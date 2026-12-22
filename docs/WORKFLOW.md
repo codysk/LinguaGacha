@@ -50,6 +50,8 @@
 
 按最终改动选择检查并合并执行；已有结果覆盖最终改动即可交付，无需重复扩跑。
 
+push 与 PR 由 [CI](../.github/workflows/ci.yml) 自动执行全部静态检查与 `node` / `renderer` 两个单测项目；`*.integration.test.ts` 依赖真实 Electron 宿主与联网下载，只在本地或 [build.yml](../.github/workflows/build.yml) 的发行包验收中运行，CI 通过不代表集成测试通过。
+
 ### 静态检查
 
 |触发条件|命令|覆盖边界|
