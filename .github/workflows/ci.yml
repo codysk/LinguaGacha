@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新推送取消仍在运行的旧检查。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Static Checks and Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+
+      # 单测只消费解析器 WASM，不编译原生工具，因此无需 Go 工具链。
+      - name: Install Dependencies
+        shell: bash
+        run: |
+          npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Check
+        run: npm run check
+
+      - name: Unit Tests
+        run: |
+          npm test -- --project node
+          npm test -- --project renderer
+
+      # Electron 集成测试依赖真实宿主与联网下载的解释器，由 build.yml 的发行包验收覆盖，不在此运行。
