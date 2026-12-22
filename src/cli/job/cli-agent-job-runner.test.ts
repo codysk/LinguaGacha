@@ -3,11 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AgentChatSnapshot, AgentEntry, AgentEntryStatus } from "../../shared/agent";
+import {
+  AGENT_CHAT_EVENT_TOPIC,
+  type AgentChatChange,
+  type AgentChatSnapshot,
+  type AgentEntry,
+  type AgentEntryStatus,
+} from "../../shared/agent";
 import { read_json_string, type JsonRecord } from "../../domain/json";
 import type { CLIAgentCommandOptions } from "../cli-parser";
 import {
   build_cli_agent_request,
+  create_agent_progress_reporter,
   run_cli_agent_job,
   wait_for_agent_idle,
   type CLIAgentJobProject,
@@ -51,7 +58,17 @@ describe("run_cli_agent_job", () => {
     expect(harness.events).toEqual(["overrides", "create", "overrides", "close"]);
     expect(harness.overrides.mock.calls[1]).toEqual([null]);
     expect(harness.reporter.emit_started).toHaveBeenCalledOnce();
-    expect(harness.reporter.emit_finished).toHaveBeenCalledExactlyOnceWith("done");
+    expect(harness.reporter.emit_finished).toHaveBeenCalledExactlyOnceWith(
+      "done",
+      undefined,
+      [],
+      undefined,
+      {
+        project_id: "p1",
+        project_path: path.join(paths.output_dir, "agent-job.lg"),
+        output_dir: paths.output_dir,
+      },
+    );
     expect(harness.subscriber_count()).toBe(0); // 等待结束后不留订阅
   });
 
@@ -98,6 +115,13 @@ describe("run_cli_agent_job", () => {
     expect(harness.reporter.emit_finished).toHaveBeenCalledExactlyOnceWith(
       "error",
       expect.any(Error),
+      [],
+      undefined,
+      {
+        project_id: "p1",
+        project_path: path.join(paths.output_dir, "agent-job.lg"),
+        output_dir: paths.output_dir,
+      },
     );
     expect(harness.events).toContain("close"); // 失败同样卸载工程并撤销覆盖
     expect(harness.overrides.mock.calls.at(-1)).toEqual([null]);
@@ -192,6 +216,28 @@ describe("wait_for_agent_idle", () => {
     running.notify();
     await expect(waiting).resolves.toBeUndefined();
     expect(running.subscriber_count()).toBe(0);
+  });
+});
+
+describe("create_agent_progress_reporter", () => {
+  it("只把 chat_update 连同当前快照交给上报器，其他主题与种子载荷被忽略", () => {
+    const emit = vi.fn();
+    const snapshot = { chatId: "c1", state: "running" } as AgentChatSnapshot;
+    const publish = create_agent_progress_reporter({ emit_agent_progress: emit }, () => snapshot);
+    const changes: AgentChatChange[] = [{ type: "doing", doing: "翻译" }];
+
+    publish("batch_task.snapshot_changed", { changes });
+    publish(AGENT_CHAT_EVENT_TOPIC, { type: "snapshot_seed", snapshot, revision: 1 });
+    publish(AGENT_CHAT_EVENT_TOPIC, { type: "chat_update", changes: "bad", revision: 2 });
+    expect(emit).not.toHaveBeenCalled();
+
+    publish(AGENT_CHAT_EVENT_TOPIC, { type: "chat_update", changes, revision: 3 });
+    expect(emit).toHaveBeenCalledExactlyOnceWith(changes, snapshot);
+
+    // 快照尚不可读时跳过，不让进度读取阻断事件流。
+    const unavailable = create_agent_progress_reporter({ emit_agent_progress: emit }, () => null);
+    unavailable(AGENT_CHAT_EVENT_TOPIC, { type: "chat_update", changes, revision: 4 });
+    expect(emit).toHaveBeenCalledOnce();
   });
 });
 

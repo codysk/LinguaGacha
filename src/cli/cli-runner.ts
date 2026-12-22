@@ -18,8 +18,10 @@ import {
   collect_failure,
 } from "../backend/bootstrap/agent-backend-bootstrap";
 import {
+  create_agent_progress_reporter,
   report_agent_question,
   run_cli_agent_job,
+  type CLIAgentJobProject,
 } from "./job/cli-agent-job-runner";
 
 /**
@@ -109,6 +111,11 @@ export async function run_cli_agent_command(
   const image_text_host = create_image_text_host(app_resources);
   const agent_image_host = create_agent_image_host();
   const failures: unknown[] = [];
+  // 进度须读取当前工程的 Agent 快照，而事件出口在组合根构造时就要给出，故经引用延后绑定。
+  let active_agent: CLIAgentJobProject["agent"] | null = null;
+  const publish_event = create_agent_progress_reporter(status_reporter, () =>
+    active_agent === null ? null : active_agent.get_snapshot(),
+  );
   const bootstrap = new AgentBackendBootstrap({
     defaultAppLanguage: resolve_system_app_language(app.getPreferredSystemLanguages()),
     appRoot: app_root,
@@ -122,7 +129,7 @@ export async function run_cli_agent_command(
       openDirectory: async () => undefined,
       pickSavePath: async () => null,
     },
-    publishEvent: () => undefined,
+    publishEvent: publish_event,
     questionWait: {
       timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
       onAsked: report_agent_question,
@@ -143,6 +150,7 @@ export async function run_cli_agent_command(
             if (agent === undefined) {
               throw new Error("Project was installed without an Agent.");
             }
+            active_agent = agent;
             return { agent, gate };
           },
         },

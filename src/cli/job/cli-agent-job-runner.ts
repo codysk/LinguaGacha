@@ -1,11 +1,21 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import type { AgentChatSnapshot, AgentPendingQuestion } from "../../shared/agent";
-import { AGENT_QUESTION_TIMEOUT_MS } from "../../shared/agent";
+import {
+  AGENT_CHAT_EVENT_TOPIC,
+  AGENT_QUESTION_TIMEOUT_MS,
+  type AgentChatChange,
+  type AgentChatSnapshot,
+  type AgentPendingQuestion,
+} from "../../shared/agent";
 import { format_i18n_message, type LocaleKey } from "../../shared/i18n";
 import { format_agent_reference } from "../../shared/agent-reference";
-import { read_json_record, read_json_string, type JsonRecord } from "../../domain/json";
+import {
+  is_json_record,
+  read_json_record,
+  read_json_string,
+  type JsonRecord,
+} from "../../domain/json";
 import { default_native_fs as fs } from "../../native/native-fs";
 import type { CLIAgentCommandOptions } from "../cli-parser";
 import { write_stderr } from "../cli-output";
@@ -78,6 +88,23 @@ export async function wait_for_agent_idle(
 }
 
 /**
+ * 把 Agent 会话事件流接到上报器。`snapshot_seed` 只用来建立基线不输出进度，
+ * `chat_update` 携带的变化连同当前快照一起交给上报器去重后输出。
+ */
+export function create_agent_progress_reporter(
+  reporter: Pick<CLIJsonStatusReporter, "emit_agent_progress">,
+  read_snapshot: () => AgentChatSnapshot | null,
+): (topic: string, payload: unknown) => void {
+  return (topic, payload) => {
+    if (topic !== AGENT_CHAT_EVENT_TOPIC || !is_json_record(payload)) return;
+    if (payload["type"] !== "chat_update" || !Array.isArray(payload["changes"])) return;
+    const snapshot = read_snapshot();
+    if (snapshot === null) return;
+    reporter.emit_agent_progress(payload["changes"] as AgentChatChange[], snapshot);
+  };
+}
+
+/**
  * 执行 Agent 命令：建工程、发默认指令、等空闲。工程与译图保留在输出目录，供 GUI 接续。
  */
 export async function run_cli_agent_job(
@@ -146,7 +173,7 @@ export async function run_cli_agent_job(
         : failures.length === 1 && turn_error === null
           ? failures[0]
           : new AggregateError([...failures, ...(turn_error === null ? [] : [turn_error])]);
-    status_reporter.emit_finished("error", error);
+    status_reporter.emit_finished("error", error, [], undefined, build_result(output_dir, project_id));
     return { status: "error", projectId: project_id, error };
   }
   if (project_id === null) {
@@ -155,8 +182,17 @@ export async function run_cli_agent_job(
     status_reporter.emit_finished("error", error);
     return { status: "error", projectId: null, error };
   }
-  status_reporter.emit_finished("done");
+  status_reporter.emit_finished("done", undefined, [], undefined, build_result(output_dir, project_id));
   return { status: "done", projectId: project_id };
+}
+
+/** 调用方可直接使用的结构化结果：工程可在 GUI 中打开接续，译图在输出目录下。 */
+function build_result(output_dir: string, project_id: string | null): Record<string, unknown> {
+  return {
+    project_id: project_id,
+    project_path: path.join(output_dir, CLI_AGENT_PROJECT_FILE_NAME),
+    output_dir,
+  };
 }
 
 /**
