@@ -207,4 +207,5 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 - **交付目录不提问**：任务内把 `translation_save_mode` 固定为 `FIXED` 并指向 `--output-dir`，Agent 调 `getOutputPaths()` 时得到 `manual=false`，不触发交付位置提问。
 - **提问超时默认**：无人值守入口注入 `questionWait`，`ask_user` 到期后采用推荐顺序第 1 项并把问题写到 `stderr`；有提问卡片的 GUI 不注入，仍由 renderer 倒计时处理。期限共用 [AGENT_QUESTION_TIMEOUT_MS](../src/shared/agent.ts)。
 - **完成判定**：批量工具在回合内同步等待，排队输入在同一次运行内排空，`AgentChatSnapshot.state` 回到 `idle` 即本轮结束；结果以最后一条用户消息条目的状态为准，失败时附带本轮错误工具输出。
+- **机器协议**：`agent.chat_event` 的 `chat_update` 转成 `agent_progress` 事件，带当前阶段 `doing`、最近 5 个工具调用（`tool` / `running` 或终态）、`run_output` 末行与 `pending_question`，按内容去重；`finished` 的 `result` 携带 `project_id`、`project_path` 与 `output_dir` 供调用方接续。
 - **中断**：首次 `SIGINT` / `SIGTERM` 只请求停止并等收尾，再次中断才立即退出。

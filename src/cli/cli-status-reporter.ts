@@ -1,11 +1,15 @@
 import type { CLICommandName } from "./cli-parser";
 import type { BatchTaskProgress, BatchTaskStatus } from "../domain/batch-task";
 import { format_diagnostic_value } from "../shared/error";
+import type { AgentChatChange, AgentChatSnapshot } from "../shared/agent";
 import { JsonTool } from "../shared/utils/json-tool";
 import type { SourceOperationResult } from "../shared/source-operation";
 
 type NowProvider = () => Date;
 type JsonLineWriter = (line: string) => void;
+
+/** 进度事件只保留最近的工具调用，长回合不随历史线性增长。 */
+const AGENT_PROGRESS_TOOL_LIMIT = 5;
 
 export interface CLIProgressStats {
   total: number; // 外部协议中的任务总量，不暴露内部 total_line 命名
@@ -28,7 +32,7 @@ interface CLIProgressInput {
 }
 
 /**
- * CLI JSONL 状态状态事件输出器；它只输出 started / progress / finished 三类机器协议事件。
+ * CLI JSONL 状态事件输出器；输出 started / progress / agent_progress / finished 机器协议事件。
  */
 export class CLIJsonStatusReporter {
   private readonly command: CLICommandName; // 外部协议的命令标识
@@ -37,6 +41,7 @@ export class CLIJsonStatusReporter {
   private started = false; // 防止异常路径重复写开始事件
   private finished = false; // 保证最终态只写一次，避免任务错误和导出错误双重上报
   private last_progress_key: string | null = null; // 只记录外部 stats，内部 snapshot revision 不影响协议节流
+  private last_agent_progress_key: string | null = null; // Agent 进度按内容去重，同一状态的重复变化不输出
 
   /**
    * 构造 CLI 状态状态事件输出器，调用方负责提供具体输出目标。
@@ -86,12 +91,14 @@ export class CLIJsonStatusReporter {
 
   /**
    * 输出最终态；成功和失败都由同一事件表达，进程退出码仍由 CLI 入口负责。
+   * `result` 携带调用方可直接使用的结构化结果，缺省时事件形状不变。
    */
   public emit_finished(
     status: BatchTaskStatus,
     error?: unknown,
     excluded_files: readonly string[] = [],
     source_operation?: SourceOperationResult,
+    result?: Readonly<Record<string, unknown>>,
   ): void {
     if (this.finished) {
       return;
@@ -106,6 +113,7 @@ export class CLIJsonStatusReporter {
     };
     if (excluded_files.length) event["excluded_files"] = [...excluded_files];
     if (source_operation) event["source_operation"] = source_operation;
+    if (result !== undefined) event["result"] = { ...result };
     if (status === "error" && error !== undefined) {
       event["error"] = {
         message:
@@ -113,6 +121,39 @@ export class CLIJsonStatusReporter {
       };
     }
     this.write_event(event);
+  }
+
+  /**
+   * 把 Agent 会话变化翻译成机器可读的进度。模型阶段、在途工具与运行日志末尾
+   * 组成当前状态，内容不变时不重复输出；`run_output` 刷新频繁，只保留末行。
+   */
+  public emit_agent_progress(
+    changes: readonly AgentChatChange[],
+    snapshot: AgentChatSnapshot,
+  ): void {
+    if (this.finished) return;
+    const tool_calls = snapshot.entries
+      .filter((entry) => entry.kind === "tool_call")
+      .map((entry) => ({
+        tool: entry.toolName,
+        status: entry.endedAt === null ? "running" : entry.status,
+      }));
+    const progress: Record<string, unknown> = {
+      doing: snapshot.doing,
+      tool_calls: tool_calls.slice(-AGENT_PROGRESS_TOOL_LIMIT),
+    };
+    if (snapshot.runOutput !== null) progress["run_output"] = snapshot.runOutput.line;
+    if (changes.some((change) => change.type === "pending_question"))
+      progress["pending_question"] = snapshot.pendingQuestion;
+    const key = JsonTool.stringifyStrict(progress);
+    if (key === this.last_agent_progress_key) return;
+    this.last_agent_progress_key = key;
+    this.write_event({
+      type: "agent_progress",
+      command: this.command,
+      timestamp: this.timestamp(),
+      progress,
+    });
   }
 
   /**
