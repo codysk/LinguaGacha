@@ -1,6 +1,10 @@
-import { expect, it } from "vitest";
+import { expect, it, vi, type FakeTimersConfig } from "vitest";
 
-import type { AgentQuestion } from "../../shared/agent";
+import {
+  type AgentPendingQuestion,
+  type AgentQuestion,
+  AGENT_QUESTION_TIMEOUT_MS,
+} from "../../shared/agent";
 import { AgentQuestionCoordinator } from "./agent-question";
 
 const question: AgentQuestion = {
@@ -47,4 +51,62 @@ it("只接受当前问题的有效回答，区分用户取消、运行中止和�
   await expect(reset_pending).rejects.toThrow(
     expect.objectContaining({ code: "runtime.cancelled" }),
   );
+});
+
+// 只伪造到期计时器；结算沿用真实的 setImmediate，与运行时的异步时序一致。
+const FAKE_TIMEOUT_ONLY: FakeTimersConfig = { toFake: ["setTimeout", "clearTimeout"] };
+
+it("注入等待期限后到期采用第 1 项，回答、取消与中止都先于到期且不残留计时器", async () => {
+  vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
+  try {
+    const asked: AgentPendingQuestion[] = [];
+    const coordinator = new AgentQuestionCoordinator(() => undefined, {
+      timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
+      onAsked: (pending) => asked.push(pending),
+    });
+
+    // 期限未到时仍可正常回答，到期计时器随问题清除。
+    const answered = coordinator.wait_for_answer("t1", question);
+    coordinator.resolve_question({ id: "t1", response: { kind: "option", optionId: "safe" } });
+    await expect(answered).resolves.toEqual({ outcome: "selected", optionId: "safe" });
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS);
+    expect(coordinator.read_pending()).toBeNull();
+
+    // 运行中止拒绝等待，到期后不得再结算出默认选项。
+    const run = new AbortController();
+    const interrupted = coordinator.wait_for_answer("t2", question, run.signal);
+    run.abort();
+    await expect(interrupted).rejects.toBe(run.signal.reason);
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS);
+
+    // 无人回答：到期采用推荐顺序的第 1 项，提问时已通知宿主。
+    const expired = coordinator.wait_for_answer("t3", question);
+    expect(asked.map(({ id }) => id)).toEqual(["t1", "t2", "t3"]);
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS - 1);
+    expect(coordinator.read_pending()?.id).toBe("t3");
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(expired).resolves.toEqual({ outcome: "selected", optionId: "safe" });
+    expect(coordinator.read_pending()).toBeNull();
+
+    // 到期后可以继续提问，旧计时器不会误清新问题。
+    const next = coordinator.wait_for_answer("t4", question);
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS);
+    await expect(next).resolves.toEqual({ outcome: "selected", optionId: "safe" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("未注入等待期限时提问一直等到回答，保持有提问卡片的 GUI 行为不变", async () => {
+  vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
+  try {
+    const coordinator = new AgentQuestionCoordinator(() => undefined);
+    const waiting = coordinator.wait_for_answer("q1", question);
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS * 2);
+    expect(coordinator.read_pending()?.id).toBe("q1");
+    coordinator.resolve_question({ id: "q1", response: { kind: "custom", text: "自定义" } });
+    await expect(waiting).resolves.toEqual({ outcome: "custom", text: "自定义" });
+  } finally {
+    vi.useRealTimers();
+  }
 });

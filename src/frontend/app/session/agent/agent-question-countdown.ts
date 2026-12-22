@@ -1,6 +1,6 @@
-import type { AgentPendingQuestion } from "@shared/agent";
+import { type AgentPendingQuestion, AGENT_QUESTION_TIMEOUT_MS } from "@shared/agent";
 
-export const AGENT_QUESTION_TIMEOUT_MS = 5 * 60 * 1_000;
+export { AGENT_QUESTION_TIMEOUT_MS }; // 期限定义在共享层，此处转出供会话与页面沿用原导入路径
 export const AGENT_QUESTION_DEFAULT_OPTION_INDEX = 0;
 const COUNTDOWN_REFRESH_MS = 1_000;
 

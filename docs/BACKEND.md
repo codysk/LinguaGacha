@@ -185,7 +185,7 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 
 ## ⌨️ CLI 任务入口
 
-每次 CLI 任务在独立临时目录中创建临时 `.lg`，使导入、质量规则、翻译提交与成果导出完全沿用工程管线；收尾撤销临时覆盖、卸载工程并清理目录，收尾错误与执行错误合并上报。
+`translate` 每次任务在独立临时目录中创建临时 `.lg`，使导入、质量规则、翻译提交与成果导出完全沿用工程管线；收尾撤销临时覆盖、卸载工程并清理目录，收尾错误与执行错误合并上报。
 
 |设置来源|覆盖范围|设计意图|
 |---|---|---|
@@ -195,3 +195,16 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 
 - **机器协议**：`stdout` 专用于 JSONL 任务状态，`stderr` 承接启动前错误与人工提示，诊断入日志；启动初始化失败在任务受理前发生，调用方须检查退出码与 `stderr`。
 - **副作用与导出底线**：CLI 复用正式创建的来源发现结果向 `stderr` 输出游戏目录备份提示，且必须早于本批全部准备操作；工程仅含被直接导出跳过的资产时返回失败与排除清单，不以空目录冒充成功；进度快照仅展示，须等 `completion` 收尾且终态为 `done` 才导出。
+
+### Agent 命令
+
+`agent` 把输入交给产品 Agent，发送与 GUI 拖入来源相同的默认指令（识别来源 → 提取术语 → 翻译 → 审校 → 导出），由模型按技能描述选用 `image` 等技能。
+
+- **共享组合根**：[agent-backend-bootstrap](../src/backend/bootstrap/agent-backend-bootstrap.ts) 是 Backend 与 Agent 的唯一共享装配，GUI 在其上叠加 Gateway 与 SSE，CLI 直接驱动服务。CLI 只能经该文件触达 Agent，其余路径不得到达 `src/backend/agent` 或 `src/backend/api`，由 `backend-rules.mjs` 的 CLI 依赖边界强制。
+- **宿主端口**：后端在 CLI 当前进程内，绘字与转码宿主直接注入而不经 `MessagePort`；`openDirectory` 与 `pickSavePath` 只由用户点击触发，无人值守时为空实现。
+- **无头绘字**：漫画绘字依赖 Chromium 离屏窗口。Linux 无显示会话时须由调用方以 `--ozone-platform=headless` 启动主程序；Ozone 平台在进程启动时选定，入口内追加为时已晚，也无法自行重启（重启会脱离 CLI 进程链，退出码与 `stdout` 传不回调用方）。`agent` 命令启动前检测显示会话，缺失该参数时不启动后端，向 `stderr` 输出完整可复制的命令行并返回 1。
+- **工程保留**：与 `translate` 不同，`agent` 在 `--output-dir` 下创建具名工程并保留，译图与 `.lg` 留在原处，可在 GUI 中打开接续审校或重译；输出目录须已存在。
+- **交付目录不提问**：任务内把 `translation_save_mode` 固定为 `FIXED` 并指向 `--output-dir`，Agent 调 `getOutputPaths()` 时得到 `manual=false`，不触发交付位置提问。
+- **提问超时默认**：无人值守入口注入 `questionWait`，`ask_user` 到期后采用推荐顺序第 1 项并把问题写到 `stderr`；有提问卡片的 GUI 不注入，仍由 renderer 倒计时处理。期限共用 [AGENT_QUESTION_TIMEOUT_MS](../src/shared/agent.ts)。
+- **完成判定**：批量工具在回合内同步等待，排队输入在同一次运行内排空，`AgentChatSnapshot.state` 回到 `idle` 即本轮结束；结果以最后一条用户消息条目的状态为准，失败时附带本轮错误工具输出。
+- **中断**：首次 `SIGINT` / `SIGTERM` 只请求停止并等收尾，再次中断才立即退出。

@@ -1,3 +1,4 @@
+import { AGENT_QUESTION_TIMEOUT_MS } from "../shared/agent";
 import type { CLICommandName } from "./cli-parser";
 
 /**
@@ -10,9 +11,11 @@ function build_global_help_text(executable_name: string): string {
 
 命令 | Commands:
   translate              执行翻译任务 | Run translation task
+  agent                  交给 Agent 按 GUI 默认流程处理 | Run the Agent with the GUI default flow
 
 示例 | Samples:
   ${executable_name} translate --input <文件或目录 | file-or-dir> --output-dir <目录 | dir> --target-language <语言码 | code>
+  ${executable_name} agent --input <漫画目录 | manga-dir> --output-dir <目录 | dir>
 
 更多说明 | More Info:
   https://github.com/neavo/LinguaGacha/wiki/CLIMode
@@ -50,6 +53,37 @@ function build_command_help_text(executable_name: string): string {
 }
 
 /**
+ * 构造 agent 命令帮助文本，说明它与 GUI 拖入来源共用同一份默认指令。
+ */
+function build_agent_help_text(executable_name: string): string {
+  return `用法 | Usage:
+  ${executable_name} agent --input <本机路径 | local-path> --output-dir <目录 | dir> [--target-language <语言码 | code>] [--source-language <语言码 | code>] [--prompt <.txt>]
+
+参数 | Options:
+  --input                必填，可重复；本机文件或目录，由 Agent 识别材料 | Required, repeatable; local file or directory
+  --output-dir           必填；须已存在，译图与工程 .lg 保留在此 | Required; must exist, keeps translated images and the .lg project
+  --target-language      可选，默认 ZH | Optional, ZH by default
+  --source-language      可选，默认 ALL | Optional, ALL by default
+  --prompt               可选；.txt 替换默认指令正文 | Optional; .txt replacing the default request text
+
+说明 | Notes:
+  与 GUI 拖入来源后发送的默认指令一致：识别来源 → 提取术语 → 翻译 → 审校 → 导出。
+  Agent 提问时无人值守，${Math.round(AGENT_QUESTION_TIMEOUT_MS / 60_000)} 分钟后默认采用第 1 项，问题输出到 stderr。
+  Uses the same default request as dropping sources into the GUI. Questions default to option 1 after ${Math.round(AGENT_QUESTION_TIMEOUT_MS / 60_000)} min and are printed to stderr.
+  模型与并发沿用桌面端配置 | Model and concurrency come from the desktop app configuration.
+  无桌面的 Linux 服务器须以 --ozone-platform=headless 启动，缺失时命令会给出完整命令行 | On a headless Linux server start with --ozone-platform=headless; the command prints the full invocation when it is missing
+
+示例 | Sample:
+  ${executable_name} agent --input ./manga --output-dir ./out
+
+更多说明 | More Info:
+  https://github.com/neavo/LinguaGacha/wiki/CLIMode
+  https://github.com/neavo/LinguaGacha/wiki/CLIModeEN
+
+`;
+}
+
+/**
  * 输出 CLI 帮助文本；命令帮助只展示当前命令需要的参数。
  */
 export function build_cli_help(
@@ -57,6 +91,7 @@ export function build_cli_help(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const executable_name = resolve_cli_executable_name(platform);
+  if (command === "agent") return build_agent_help_text(executable_name);
   return command === undefined
     ? build_global_help_text(executable_name)
     : build_command_help_text(executable_name);
@@ -73,6 +108,23 @@ function resolve_cli_executable_name(platform: NodeJS.Platform): string {
     return "LinguaGacha --cli";
   }
   return "LinguaGacha.AppImage --cli";
+}
+
+/**
+ * 无显示会话下 `agent` 命令无法启动时，给出可直接复制执行的完整命令行。
+ * Ozone 平台在进程启动时选定，必须在 `--cli` 之前作为主程序参数传入。
+ */
+export function build_headless_hint(platform: NodeJS.Platform, argv: readonly string[]): string {
+  const executable = resolve_cli_executable_name(platform).split(" ");
+  const quoted = argv.map((arg) => (/\s/u.test(arg) ? JSON.stringify(arg) : arg));
+  const command = [...executable.slice(0, -1), "--ozone-platform=headless", ...executable.slice(-1), ...quoted];
+  return [
+    "未检测到显示会话。绘字需要 Chromium，在无桌面的 Linux 服务器上须以 Ozone headless 平台启动。",
+    "No display session found. Rendering text into images needs Chromium, which must start with the Ozone headless platform on a headless Linux server.",
+    "",
+    `  ${command.join(" ")}`,
+    "",
+  ].join("\n");
 }
 
 /**

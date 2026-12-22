@@ -123,15 +123,16 @@ function create_backend_api_dependency_rule() {
   };
 }
 
-/** CLI 入口与其可达依赖都不能携带 GUI Agent、API 或底层存储实现。 */
+/** CLI 只能经共享 Agent 组合根触达 Agent，其余入口不得到达 Agent、API 或底层存储实现。 */
 function create_cli_dependency_rule() {
   return {
     name: "CLI 后端依赖边界",
     check: (context) => {
       const errors = [];
+      const api_root = path.join(context.project_root, "src", "backend", "api");
       const forbidden_runtime_roots = [
         path.join(context.project_root, "src", "backend", "agent"),
-        path.join(context.project_root, "src", "backend", "api"),
+        api_root,
       ];
       const forbidden_direct_roots = [
         path.join(context.project_root, "src", "backend", "cache"),
@@ -140,6 +141,13 @@ function create_cli_dependency_rule() {
       const forbidden_files = [
         path.join(context.project_root, "src", "backend", "project", "project-write-store"),
       ];
+      const agent_entry = path.join(
+        context.project_root,
+        "src",
+        "backend",
+        "bootstrap",
+        "agent-backend-bootstrap",
+      );
       const source_by_module_path = index_source_module_paths(context.files);
       const cli_files = context.files.filter(is_cli_production_source);
       for (const file_path of cli_files) {
@@ -166,6 +174,11 @@ function create_cli_dependency_rule() {
           source_by_module_path,
           forbidden_runtime_roots,
           visited,
+          {
+            agent_entry,
+            agent_root: path.join(context.project_root, "src", "backend", "agent"),
+            api_root,
+          },
         );
         for (const forbidden of reachable_forbidden) {
           errors.push({
@@ -179,21 +192,36 @@ function create_cli_dependency_rule() {
   };
 }
 
-/** 沿仓库内相对 import 递归查找 CLI 可达的受限运行时目录。 */
+/**
+ * 沿仓库内相对 import 递归查找 CLI 可达的受限运行时目录。
+ * 进入 `agent_entry` 后放行其内侧的 Agent 实现；API 适配层在任何路径上都不放行。
+ */
 function collect_reachable_forbidden_imports(
   file_path,
   context,
   source_by_module_path,
   forbidden_roots,
   visited,
+  exemptions,
+  agent_allowed = false,
 ) {
-  if (visited.has(file_path)) return new Set();
-  visited.add(file_path);
+  // 已放行与未放行是两条不同的到达路径，同一文件在两种状态下都要各查一次。
+  const visit_key = `${agent_allowed ? "a" : "f"}:${file_path}`;
+  if (visited.has(visit_key)) return new Set();
+  visited.add(visit_key);
   const result = new Set();
   for (const import_entry of context.read_imports(file_path)) {
     const target = context.resolve_import(file_path, import_entry.specifier);
     if (target === null) continue;
-    if (forbidden_roots.some((root) => is_path_inside(target, root))) {
+    const is_agent_root =
+      exemptions !== undefined && is_path_inside(target, exemptions.agent_root);
+    const enters_agent_entry = exemptions !== undefined && target === exemptions.agent_entry;
+    if (
+      forbidden_roots.some((root) => is_path_inside(target, root)) &&
+      // 只有经共享 Agent 组合根进入时放行 Agent 实现，API 适配层在任何路径上都禁止。
+      !(agent_allowed && is_agent_root) &&
+      !enters_agent_entry
+    ) {
       result.add(target);
       continue;
     }
@@ -205,6 +233,8 @@ function collect_reachable_forbidden_imports(
       source_by_module_path,
       forbidden_roots,
       visited,
+      exemptions,
+      agent_allowed || enters_agent_entry,
     )) {
       result.add(forbidden);
     }
