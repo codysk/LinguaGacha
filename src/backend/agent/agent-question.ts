@@ -15,14 +15,24 @@ type PendingQuestion = {
   resolve: (result: AgentQuestionResult) => void;
   reject: (error: unknown) => void;
   unsubscribe: () => void;
+  timeout: ReturnType<typeof setTimeout> | null; // 仅宿主注入超时时存在，随问题清除
 };
+
+/** 无人在场时的提问等待策略；缺省表示一直等到用户回答或运行中止。 */
+export type AgentQuestionWaitOptions = Readonly<{
+  timeoutMs?: number;
+  onAsked?: (question: AgentPendingQuestion) => void; // 配置超时的宿主没有提问卡片，提问时通知它留痕
+}>;
 
 /** 每个会话只允许一个工具等待回答，取消运行和用户取消回答有不同的结果。 */
 export class AgentQuestionCoordinator {
   private pending: PendingQuestion | null = null;
 
   /** `AgentService` 同步发布问题与输入队列状态。 */
-  public constructor(private readonly on_change: () => void) {}
+  public constructor(
+    private readonly on_change: () => void,
+    private readonly wait: AgentQuestionWaitOptions = {},
+  ) {}
 
   /** 只复制公开字段，避免事件订阅者修改待校验的选项。 */
   public read_pending(): AgentPendingQuestion | null {
@@ -49,8 +59,15 @@ export class AgentQuestionCoordinator {
       resolve,
       reject,
       unsubscribe: () => signal?.removeEventListener("abort", on_abort),
+      timeout: null,
     };
     signal?.addEventListener("abort", on_abort);
+    const { timeoutMs, onAsked } = this.wait;
+    if (timeoutMs !== undefined) {
+      // 到期与用户回答走同一结算入口，问题身份不再匹配时不重复结算。
+      this.pending.timeout = setTimeout(() => this.expire(tool_call_id), timeoutMs);
+      if (onAsked !== undefined) onAsked(this.pending.snapshot);
+    }
     this.on_change();
     return promise;
   }
@@ -83,8 +100,19 @@ export class AgentQuestionCoordinator {
   /** 先解除订阅，旧工具的中止信号不能取消下一个问题。 */
   private clear(pending: PendingQuestion): void {
     pending.unsubscribe();
+    if (pending.timeout !== null) clearTimeout(pending.timeout);
     this.pending = null;
     this.on_change();
+  }
+
+  /** 等待超时后采用推荐顺序的第 1 项，效果与用户选择该选项相同。 */
+  private expire(tool_call_id: string): void {
+    const pending = this.pending;
+    if (pending === null || pending.snapshot.id !== tool_call_id) return;
+    this.resolve_question({
+      id: tool_call_id,
+      response: { kind: "option", optionId: pending.snapshot.question.options[0].id },
+    });
   }
 }
 

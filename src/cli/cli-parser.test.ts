@@ -64,3 +64,62 @@ describe("parse_cli_args", () => {
     );
   });
 });
+
+describe("agent 命令", () => {
+  const INPUT_ARGV = ["agent", "--input", "book", "--output-dir", "out"] as const;
+
+  it("语言与指令可选，省略时沿用 GUI 新建工程的默认语言", () => {
+    expect(parse_cli_args([...INPUT_ARGV])).toEqual({
+      kind: "command",
+      command: {
+        command: "agent",
+        inputPaths: ["book"],
+        outputDir: "out",
+        sourceLanguage: "ALL",
+        targetLanguage: "ZH",
+        promptPath: null,
+      },
+    });
+    expect(parse_cli_args(["agent", "--help"])).toEqual({ kind: "help", command: "agent" });
+  });
+
+  it("保留多个本机路径的顺序，归一化显式语言码并接受 .txt 指令", () => {
+    expect(
+      parse_cli_args([
+        ...INPUT_ARGV,
+        "--input",
+        "extra.image",
+        "--source-language",
+        "ja",
+        "--target-language",
+        "en",
+        "--prompt",
+        "request.txt",
+      ]),
+    ).toEqual({
+      kind: "command",
+      command: {
+        command: "agent",
+        inputPaths: ["book", "extra.image"],
+        outputDir: "out",
+        sourceLanguage: "JA",
+        targetLanguage: "EN",
+        promptPath: "request.txt",
+      },
+    });
+  });
+
+  it.each([
+    ["缺少输入", ["agent", "--output-dir", "out"]],
+    ["缺少输出目录", ["agent", "--input", "book"]],
+    ["非法目标语言", [...INPUT_ARGV, "--target-language", "ALL"]],
+    ["非法源语言", [...INPUT_ARGV, "--source-language", "QQ"]],
+    ["错误指令格式", [...INPUT_ARGV, "--prompt", "request.md"]],
+    ["不接受翻译任务专属规则", [...INPUT_ARGV, "--glossary", "g.json"]],
+    ["未知选项", [...INPUT_ARGV, "--bad", "x"]],
+  ] as const)("拒绝%s并返回 usage 退出码 2", (_name, argv) => {
+    expect(() => parse_cli_args([...argv])).toThrowError(
+      expect.objectContaining({ exitCode: 2 }) as CLIUsageError,
+    );
+  });
+});

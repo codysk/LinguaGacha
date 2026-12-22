@@ -71,6 +71,8 @@ export const AGENT_QUESTION_OPTION_MAX = 3;
 export const AGENT_QUESTION_PROMPT_LIMIT = 64;
 export const AGENT_QUESTION_DESCRIPTION_LIMIT = 96;
 export const AGENT_QUESTION_LABEL_LIMIT = 40;
+/** 提问无人回答时的等待上限，renderer 倒计时与无人值守宿主的到期默认共用同一期限。 */
+export const AGENT_QUESTION_TIMEOUT_MS = 5 * 60 * 1_000;
 
 /** 单次工具调用只提出一个问题和一至三个固定选项，自定义答案由 renderer 提供。 */
 export type AgentQuestion = JsonRecord & {

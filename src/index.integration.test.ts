@@ -148,6 +148,14 @@ it("主进程 ESM 分包均可编译，仓库外 ASAR 可启动 CLI、读取 SDK
       { cwd: root, timeout: 20_000 },
     );
     assert.match(cli.stdout, /--help/);
+    // agent 命令的帮助在检测显示会话之前输出，不需要 Ozone 参数即可证明该命令的分包可启动。
+    const agent_help = await run_electron_app(
+      path.join(packaged_bundle, "index.js"),
+      ["--cli", "agent", "--help"],
+      { cwd: root, timeout: 20_000 },
+    );
+    assert.match(agent_help.stdout, /agent --input/);
+    assert.match(agent_help.stdout, /--ozone-platform=headless/);
     const provider = "builtin/providers/custom.json";
     await cp(path.resolve(provider), path.join(root, provider));
     await run_electron_node(

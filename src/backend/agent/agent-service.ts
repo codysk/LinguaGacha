@@ -63,7 +63,7 @@ import type { LogWriter } from "../log/log-manager";
 import type { AgentWorkspaceDirectories } from "./workspace/directories";
 import { random_id } from "../../shared/utils/identifier";
 import type { ProjectOperationGate } from "../runtime-operation-gate";
-import { AgentQuestionCoordinator } from "./agent-question";
+import { AgentQuestionCoordinator, type AgentQuestionWaitOptions } from "./agent-question";
 import {
   register_agent_model,
   resolve_agent_batch_model,
@@ -122,6 +122,7 @@ type AgentServiceOptions = {
   images: Pick<AgentImageService, "prepare" | "prepare_jpeg">;
   logManager: Pick<LogWriter, "scope">;
   publish: (topic: string, payload: Readonly<Record<string, JsonSnapshot>>) => void; // SSE 同步序列化，只读消费该值。
+  questionWait?: AgentQuestionWaitOptions; // 有提问卡片的 GUI 不传；无人值守入口注入超时默认
 };
 
 type AgentChatFields = Pick<
@@ -246,7 +247,10 @@ export class AgentService {
     this.publish = (topic, payload) =>
       options.publish(topic, { ...payload, projectId: options.projectId });
     // 待回答的问题只在当前工具等待期间发布，重开会话时由 SDK 取消遗留任务。
-    this.questions = new AgentQuestionCoordinator(() => this.publish_snapshot());
+    this.questions = new AgentQuestionCoordinator(
+      () => this.publish_snapshot(),
+      options.questionWait ?? {},
+    );
   }
 
   /** 会话清理期间拒绝激活工作区链接。 */

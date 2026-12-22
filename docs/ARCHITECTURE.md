@@ -15,7 +15,7 @@ LinguaGacha 让 GUI、CLI 与产品 Agent 共用一套后端业务能力与工�
 
 ## 🧩 进程隔离与资源边界
 
-GUI 将完整后端放入独立 `worker_thread`，使业务执行与 Electron 窗口生命周期分离；CLI 在当前进程内实例化共享后端，按单次任务释放。
+GUI 将完整后端放入独立 `worker_thread`，使业务执行与 Electron 窗口生命周期分离；CLI 在当前进程内实例化共享后端，按单次任务释放。两者的 Backend 与 Agent 装配共用同一组合根，GUI 另行叠加 Gateway 与 SSE。
 
 ```mermaid
 flowchart LR
@@ -27,6 +27,7 @@ flowchart LR
     Runtime --> Services("共享后端业务能力")
     CLI --> Services
     Runtime --> Agent("产品 Agent")
+    CLI -->|"agent 命令"| Agent
     Agent --> Services
     Agent --> Workspace("Node 工作区子进程")
     Services --> Workers("计算与翻译线程")
@@ -36,7 +37,7 @@ flowchart LR
 - **真实文件系统与只读快照**：业务文件系统只处理真实磁盘对象，容器内容经显式解析处理。发行 `resources/` 是当前版本完整拥有的只读快照，路径由入口显式注入，不随工作目录漂移：
   - 共享资源：无前缀目录（如 `builtin/`、`fonts/`、`bin/`）
   - Backend 专属资源：`backend-*`
-  - GUI Agent 专属资源：`agent-*`
+  - Agent 专属资源：`agent-*`，GUI 与 CLI 的 `agent` 命令共用
   - 运行时状态只能写入 `userdata/`、`log/` 或会话工作区，禁止反写发行资源。
 - **模块依赖方向**：跨层与前后端依赖边界由 `npm run check` 静态强制，详见 [WORKFLOW](WORKFLOW.md)。
 

@@ -12,7 +12,8 @@
 |领域|实现入口|
 |---|---|
 |启动、资源注入与关闭|[产品入口](../src/index.ts)、[后端组合根](../src/backend/bootstrap/)、[GUI 入口](../src/gui/gui-entry.ts)|
-|CLI 入口与任务|[参数解析](../src/cli/cli-parser.ts)、[状态输出](../src/cli/cli-status-reporter.ts)、[任务执行](../src/cli/job/cli-job-runner.ts)|
+|CLI 入口与任务|[参数解析](../src/cli/cli-parser.ts)、[状态输出](../src/cli/cli-status-reporter.ts)、[翻译任务执行](../src/cli/job/cli-job-runner.ts)、[Agent 任务执行](../src/cli/job/cli-agent-job-runner.ts)|
+|Backend 与 Agent 装配|[共享组合根](../src/backend/bootstrap/agent-backend-bootstrap.ts)、[GUI 组合根](../src/backend/bootstrap/gui-backend-bootstrap.ts)、[提问等待策略](../src/backend/agent/agent-question.ts)|
 |API、SSE 与错误|[API](../src/backend/api/)、[共享协议](../src/shared/)、[错误定义](../src/shared/error/)|
 |工程、修订、缓存与互斥|[工程服务](../src/backend/project/)、[缓存](../src/backend/cache/)、[运行互斥](../src/backend/runtime-operation-gate.ts)|
 |数据库、迁移与平台 IO|[数据库](../src/backend/database/)、[迁移](../src/backend/migration/)、[平台 IO](../src/native/)|
@@ -38,6 +39,7 @@
 - **依赖安装**：根安装用 `npm ci` 且**保留 optional dependencies**（`tsrs` 依赖与构建宿主架构匹配的原生包，与 Electron 目标打包架构无关）。
 - **开发缓存与发行隔离**：`npm run dev` 产物在 `build/dev/resources/`，`npm run build` 始终重跑 `build/resources/` 不复用开发缓存；强制重准备可删 `build/dev/resources/.development-cache` 或整目录。自定义资源输出须放仓库外。
 - **类型检查器 `tsrs`**：声明契约测试与类型检查共用同一编译器；升级 `tsrs` 须对照同版 TypeScript 全量诊断并验证增量与构建；`tsrs` 暂不支持 Windows `--watch` 与本地编辑器 SDK，编辑器沿用既有 TS 服务。
+- **CLI `agent` 命令运行前提**：漫画绘字依赖 Chromium 离屏窗口，无桌面的 Linux 须以 `./LinguaGacha.AppImage --ozone-platform=headless --cli agent ...` 启动，缺参时命令会打印完整命令行并退出；该结论由上表的无头绘字测试守护，改动启动参数或 Electron 版本后须重跑。首次运行会下载工作区 Node 环境、Python 依赖与约 108 MB 推理模型，须联网；模型沿用桌面端配置，无 GUI 的机器需预先放置 `userdata/` 下的配置。
 - **依赖升级要点**：
   - 升级 `uv` 时同步更新 [uv.mjs](../buildtools/builder/uv.mjs) 的六平台官方 SHA-256，发行验收核对 `bin/uv[.exe] --version` 与 `bundledTools.uv` 一致。
   - 升级公式依赖时除 `npm run check` 校验 `katex` 无嵌套异版外，须用含行内与块级公式样本验证前端与 PDF 渲染。
@@ -85,6 +87,7 @@ npm test -- --project renderer <测试文件路径...>
 |Agent 编解码与绘字|`src/native/agent-image-host.integration.test.ts`、`src/native/image-text-host.integration.test.ts`|`LINGUAGACHA_IMAGE_TEXT_QA_DIR` 输出字层供视觉核对|
 |PDF 打印宿主|`src/native/pdf-host.integration.test.ts`|`LINGUAGACHA_PDF_QA_DIR` 输出视觉检查产物；旧工程跑 `legacy-pdf-to-generic-migration.test.ts`|
 |共享字体 `public/fonts/`|`app-resources.integration.test.ts`、`pdf-host.integration.test.ts`|另核对中日韩、拉丁文、等宽与 emoji 显示|
+|无显示服务器的绘字|`src/native/image-text-host-headless.integration.test.ts`|清空 `XDG_RUNTIME_DIR` 才能切断 WSLg 的 Wayland，仅取消 `DISPLAY` 不够；验证默认启动失败而进程参数 `--ozone-platform=headless` 可渲染|
 |游戏准备线程|`src/backend/file/shared/game/prepare-worker.integration.test.ts`|正式构建入口验证退出与句柄释放|
 |renderer 热更新 / 状态刷新|`npm run dev` 手动验证|改文案/组件保交互状态，改共享运行态整页重载|
 |Windows CLI 启动器 / 更新器|在 `buildtools/builder/cli/` 或 `berserker/` 跑 `go test ./...`|更新器进程测试须在 Windows 执行|
