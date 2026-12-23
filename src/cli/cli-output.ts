@@ -94,6 +94,7 @@ function build_acp_help_text(executable_name: string): string {
   Serves ACP v1 NDJSON JSON-RPC over stdin/stdout; stdout contains protocol frames only.
   session/new 的 cwd 是会话文件根与输出根，成果保留在 cwd/linguagacha-output/<sessionId>/。
   session/new cwd is the session file/output root; results remain under cwd/linguagacha-output/<sessionId>/.
+  模型与并发沿用桌面端配置 | Model and concurrency come from the desktop app configuration.
   无桌面的 Linux 服务器须以 --ozone-platform=headless 启动。
   On a headless Linux server start the executable with --ozone-platform=headless.
 

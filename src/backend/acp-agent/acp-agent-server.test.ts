@@ -46,6 +46,7 @@ function fixture_runtime() {
     close,
   };
   const runtime: AcpAgentRuntime = {
+    agentVersion: "0.153.0",
     newSession: vi.fn(async (options) => {
       opened.push(options);
       return runtime_session;
@@ -89,7 +90,7 @@ it("声明 options/close 并以领域语言常量提供默认 select options", a
     const initialized = await initialize(agent_context, capabilities);
     expect(initialized).toMatchObject({
       protocolVersion: 1,
-      agentInfo: { name: "linguagacha", title: "LinguaGacha" },
+      agentInfo: { name: "linguagacha", title: "LinguaGacha", version: "0.153.0" },
       agentCapabilities: { sessionCapabilities: { options: {}, close: {} } },
     });
 
@@ -187,6 +188,17 @@ it("校验 cwd 并显式拒绝 additionalDirectories、mcpServers 与 systemProm
     await expect_invalid({
       cwd: cwd.path,
       mcpServers: [{ type: "http", name: "fixture", url: "https://example.test", headers: [] }],
+    });
+    await expect_invalid({
+      cwd: cwd.path,
+      mcpServers: [{ name: "relative", command: "node", args: [], env: [] }],
+    });
+    await expect_invalid({
+      cwd: cwd.path,
+      mcpServers: [
+        { name: "dup", command: process.execPath, args: [], env: [] },
+        { name: "dup", command: process.execPath, args: [], env: [] },
+      ],
     });
     await expect_invalid({
       cwd: cwd.path,

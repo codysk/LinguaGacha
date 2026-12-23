@@ -11,11 +11,15 @@ import { methods, RequestError } from "@agentclientprotocol/sdk";
 
 import type { ConfiguredSourceLanguageCode, TargetLanguageCode } from "../../domain/language";
 import type { JsonRecord, JsonSnapshot } from "../../domain/json";
-import { format_agent_translation_text } from "../../shared/agent-input-steps";
-import type {
-  AgentChatEvent,
-  AgentPendingQuestion,
-  AgentQuestionResponse,
+import {
+  format_agent_path_request,
+  format_agent_translation_text,
+} from "../../shared/agent-input-steps";
+import {
+  AGENT_QUESTION_TIMEOUT_MS,
+  type AgentChatEvent,
+  type AgentPendingQuestion,
+  type AgentQuestionResponse,
 } from "../../shared/agent";
 import { format_i18n_message, type LocaleKey } from "../../shared/i18n";
 import { default_native_fs as fs } from "../../native/native-fs";
@@ -34,12 +38,16 @@ import type {
 
 const OUTPUT_ROOT_NAME = "linguagacha-output";
 const PROJECT_FILE_NAME = "project.lg";
-const QUESTION_TIMEOUT_MS = 5 * 60 * 1_000;
+const PROJECT_SIDECAR_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 
 export type AcpAgentBackendRuntimeServices = Pick<
   BackendServices<AgentService>,
-  "app" | "create_project" | "close_project" | "projects"
+  "create_project" | "close_project" | "projects"
 > & {
+  app: {
+    settings: BackendServices<AgentService>["app"]["settings"];
+    metadata?: Pick<BackendServices<AgentService>["app"]["metadata"], "read_version_or_default">;
+  };
   projects: {
     require(id: unknown): {
       agent?: AgentService;
@@ -59,8 +67,9 @@ type SessionBinding = {
   client: AgentContext;
   mcp: AcpAgentMcpSessions;
   projectId: string | null;
+  turnCount: number;
   mapper: AcpAgentEventMapper | null;
-  promptSignal: AbortSignal | null;
+  promptAbort: AbortController | null;
   promptDone: Promise<void> | null;
   closePromise: Promise<void> | null;
   closed: boolean;
@@ -70,8 +79,11 @@ type SessionBinding = {
 export class AcpAgentBackendRuntime implements AcpAgentRuntime {
   private readonly sessions = new Map<string, SessionBinding>();
   private active: SessionBinding | null = null;
+  public readonly agentVersion: string | undefined;
 
-  public constructor(private readonly services: AcpAgentBackendRuntimeServices) {}
+  public constructor(private readonly services: AcpAgentBackendRuntimeServices) {
+    this.agentVersion = services.app.metadata?.read_version_or_default();
+  }
 
   public async newSession(options: AcpAgentRuntimeSessionOptions): Promise<AcpAgentRuntimeSession> {
     const cwd = fs.real_path(options.cwd);
@@ -93,7 +105,13 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
         "LinguaGacha session directory resolves outside the output root",
       );
     }
-    const mcp = await AcpAgentMcpSessions.connect(cwd, options.mcpServers ?? []);
+    let mcp: AcpAgentMcpSessions;
+    try {
+      mcp = await AcpAgentMcpSessions.connect(cwd, options.mcpServers ?? []);
+    } catch (error) {
+      await fs.remove_async(outputDir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     const binding: SessionBinding = {
       sessionId: options.sessionId,
       cwd,
@@ -105,8 +123,9 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
       client: options.client,
       mcp,
       projectId: null,
+      turnCount: 0,
       mapper: null,
-      promptSignal: null,
+      promptAbort: null,
       promptDone: null,
       closePromise: null,
       closed: false,
@@ -152,7 +171,7 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
     const binding = this.find_project(project);
     if (binding === undefined) return undefined;
     return {
-      timeoutMs: QUESTION_TIMEOUT_MS,
+      timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
       answer: (question: AgentPendingQuestion, signal?: AbortSignal) =>
         this.answer_question(binding, question, signal),
     };
@@ -219,30 +238,44 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
         "LinguaGacha is already running another session",
       );
     }
+    // 参数校验先于懒建工程，非法资源引用或空内容不得在磁盘上留下空工程。
+    const parsed_prompt = parse_prompt_content(binding, content);
     this.active = binding;
-    binding.promptSignal = options.signal;
+    const prompt_abort = new AbortController();
+    const combined_signal = AbortSignal.any([options.signal, prompt_abort.signal]);
+    binding.promptAbort = prompt_abort;
     const done = Promise.withResolvers<void>();
     binding.promptDone = done.promise;
     this.services.app.settings.set_transient_overrides(build_session_overrides(binding.outputDir));
+    let mapper: AcpAgentEventMapper | null = null;
     try {
       await this.ensure_project(binding);
       const agent = this.require_agent(binding);
       const snapshot = agent.get_snapshot();
-      const mapper = new AcpAgentEventMapper({
+      mapper = new AcpAgentEventMapper({
         snapshot,
         clientCapabilities: binding.clientCapabilities,
         observe: options.observe,
       });
       binding.mapper = mapper;
-      const text = build_prompt_text(binding, content, snapshot.entries.length === 0);
-      const summary = await agent.run_to_completion(text, options.signal);
+      const text = format_parsed_prompt(parsed_prompt, snapshot.entries.length === 0);
+      const turn = ++binding.turnCount;
+      let summary: AgentRunSummary;
+      try {
+        summary = await agent.run_to_completion(text, combined_signal);
+      } catch (error) {
+        mapper.finish(combined_signal.aborted ? "cancelled" : "error");
+        await mapper.drain().catch(() => undefined); // 保留原始执行故障，不让次生排水错误覆盖它。
+        if (combined_signal.aborted) return "cancelled";
+        throw error;
+      }
       mapper.reconcile(agent.get_snapshot());
       mapper.set_context_window(summary.contextWindow);
-      mapper.finish(options.signal.aborted ? "cancelled" : summary.status);
+      mapper.finish(combined_signal.aborted ? "cancelled" : summary.status);
       await mapper.drain();
       if (summary.status === "success") {
         const has_outputs = read_deliverables(binding);
-        const messageId = `linguagacha-result-${binding.sessionId}`;
+        const messageId = `linguagacha-result-${binding.sessionId}-${turn}`;
         const contents: ContentBlock[] = [
           {
             type: "text",
@@ -267,13 +300,13 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
           await options.observe({ sessionUpdate: "agent_message_chunk", messageId, content });
         }
       }
-      return summary_stop_reason(summary, options.signal);
+      return summary_stop_reason(summary, combined_signal);
     } finally {
       done.resolve();
       if (binding.promptDone === done.promise) binding.promptDone = null;
+      if (binding.promptAbort === prompt_abort) binding.promptAbort = null;
       this.services.app.settings.set_transient_overrides(null);
       binding.mapper = null;
-      binding.promptSignal = null;
       if (this.active === binding) this.active = null;
     }
   }
@@ -318,6 +351,8 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
     signal?: AbortSignal,
   ): Promise<AgentQuestionResponse | null> {
     if (binding.clientCapabilities.elicitation?.form === undefined) return null;
+    await binding.mapper?.drain();
+    signal?.throwIfAborted();
     const response = await binding.client.request(
       methods.client.elicitation.create,
       {
@@ -372,6 +407,8 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
   private close_session(binding: SessionBinding): Promise<void> {
     if (binding.closePromise !== null) return binding.closePromise;
     binding.closed = true;
+    // 直接调用 runtime.close()（含未先发 session/cancel 的断连收尾）也须中止在途回合。
+    binding.promptAbort?.abort(RequestError.requestCancelled());
     const close = (async () => {
       await binding.promptDone;
       const failures: unknown[] = [];
@@ -400,9 +437,9 @@ function read_deliverables(binding: Pick<SessionBinding, "projectPath" | "output
   if (!fs.exists(binding.projectPath)) {
     throw RequestError.internalError(undefined, "LinguaGacha project was not written");
   }
-  return fs
-    .read_dir_names(binding.outputDir)
-    .some((name) => name !== path.basename(binding.projectPath));
+  const project_name = path.basename(binding.projectPath);
+  const ignored = new Set(PROJECT_SIDECAR_SUFFIXES.map((suffix) => `${project_name}${suffix}`));
+  return fs.read_dir_names(binding.outputDir).some((name) => !ignored.has(name));
 }
 
 function build_session_overrides(output_dir: string): JsonRecord {
@@ -421,16 +458,27 @@ function build_session_overrides(output_dir: string): JsonRecord {
 function summary_stop_reason(summary: AgentRunSummary, signal: AbortSignal): StopReason {
   if (signal.aborted || summary.status === "stopped") return "cancelled";
   if (summary.status === "error") {
-    throw RequestError.internalError(undefined, "LinguaGacha Agent turn failed");
+    const detail =
+      summary.error instanceof Error && summary.error.message.trim() !== ""
+        ? summary.error.message.trim()
+        : undefined;
+    throw RequestError.internalError(
+      detail === undefined ? undefined : { details: detail },
+      detail ?? "LinguaGacha Agent turn failed",
+    );
   }
   return "end_turn";
 }
 
-function build_prompt_text(
+type ParsedPromptContent = Readonly<{
+  prompt: string;
+  paths: readonly string[];
+}>;
+
+function parse_prompt_content(
   binding: Pick<SessionBinding, "cwd">,
   content: readonly ContentBlock[],
-  first_turn: boolean,
-): string {
+): ParsedPromptContent {
   const texts: string[] = [];
   const paths: string[] = [];
   for (const block of content) {
@@ -463,17 +511,16 @@ function build_prompt_text(
   if (texts.length === 0 && paths.length === 0) {
     throw RequestError.invalidParams(undefined, "prompt must contain text or local resource links");
   }
-  const prompt = texts.join("\n\n");
-  if (!first_turn || paths.length === 0) {
-    if (paths.length === 0) return prompt;
-    const t = zh_text;
-    return format_agent_translation_text(t, paths, prompt || t("app.agent_input.import_sources"));
-  }
-  return format_agent_translation_text(
-    zh_text,
-    paths,
-    prompt || zh_text("app.agent_input.import_sources"),
-  );
+  return { prompt: texts.join("\n\n"), paths };
+}
+
+/** 首轮附带资源沿用 GUI 拖入来源的四步流程；后续轮次只附带 `@file` 引用，不强制套用完整翻译步骤。 */
+function format_parsed_prompt({ prompt, paths }: ParsedPromptContent, first_turn: boolean): string {
+  if (paths.length === 0) return prompt;
+  const heading = prompt || zh_text("app.agent_input.import_sources");
+  return first_turn
+    ? format_agent_translation_text(zh_text, paths, heading)
+    : format_agent_path_request(zh_text, heading, paths).text;
 }
 
 const zh_text = (key: LocaleKey) => format_i18n_message("zh-CN", key);

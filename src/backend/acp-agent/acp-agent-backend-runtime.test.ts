@@ -31,7 +31,7 @@ function empty_snapshot(): AgentChatSnapshot {
   };
 }
 
-function fixture_services(options: { output?: boolean } = {}) {
+function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}) {
   let snapshot = empty_snapshot();
   let project_id: string | null = null;
   let created_project_path: string | null = null;
@@ -39,7 +39,23 @@ function fixture_services(options: { output?: boolean } = {}) {
     get_snapshot: vi.fn(() => structuredClone(snapshot)),
     run_to_completion: vi.fn(async (_text: string, signal: AbortSignal) => {
       signal.throwIfAborted();
-      snapshot = { ...snapshot, revision: snapshot.revision + 1 };
+      snapshot = {
+        ...snapshot,
+        revision: snapshot.revision + 1,
+        entries: [
+          ...snapshot.entries,
+          {
+            kind: "user_message",
+            id: `round-${snapshot.revision + 1}`,
+            delivery: "round",
+            text: _text,
+            status: "success",
+            createdAt: 1,
+            endedAt: 2,
+            averageTokensPerSecond: null,
+          },
+        ],
+      };
       return {
         status: "success" as const,
         usage: snapshot.usage,
@@ -54,6 +70,10 @@ function fixture_services(options: { output?: boolean } = {}) {
     if (typeof project_path !== "string") throw new Error("Expected project path");
     created_project_path = project_path;
     fs.writeFileSync(created_project_path, "project");
+    if (options.sidecars === true) {
+      fs.writeFileSync(`${created_project_path}-wal`, "wal");
+      fs.writeFileSync(`${created_project_path}-shm`, "shm");
+    }
     if (options.output === true) {
       fs.mkdirSync(path.join(path.dirname(created_project_path), "translated"));
     }
@@ -62,7 +82,10 @@ function fixture_services(options: { output?: boolean } = {}) {
   const update_project_settings = vi.fn(async () => ({}));
   const close_project = vi.fn(async () => ({}));
   const services = {
-    app: { settings: { set_transient_overrides: overrides } },
+    app: {
+      settings: { set_transient_overrides: overrides },
+      metadata: { read_version_or_default: () => "0.153.0" },
+    },
     create_project,
     close_project,
     projects: {
@@ -167,13 +190,145 @@ it("首轮创建保留工程、固定输出设置并把 root 内 resource_link �
 
     await context.request(methods.agent.session.prompt, {
       sessionId,
-      prompt: [{ type: "text", text: "再检查一次术语" }],
+      prompt: [
+        { type: "text", text: "再检查一次术语" },
+        { type: "resource_link", uri: pathToFileURL(source).href, name: "chapter" },
+      ],
     });
     expect(fixture.create_project).toHaveBeenCalledOnce();
-    expect(vi.mocked(fixture.agent.run_to_completion).mock.calls[1]?.[0]).toBe("再检查一次术语");
+    const second_sent = vi.mocked(fixture.agent.run_to_completion).mock.calls[1]?.[0];
+    expect(second_sent).toContain("再检查一次术语");
+    expect(second_sent).toContain(`@file(${JSON.stringify(fs.realpathSync(source))})`);
+    expect(second_sent).not.toContain("@skill("); // 后续轮次不强制套用首轮四步翻译模板。
+    const result_message_ids = updates
+      .filter(
+        (item): item is { sessionUpdate: string; messageId?: string } =>
+          typeof item === "object" &&
+          item !== null &&
+          "sessionUpdate" in item &&
+          item.sessionUpdate === "agent_message_chunk",
+      )
+      .map((item) => item.messageId);
+    expect(new Set(result_message_ids).size).toBe(2);
 
     await context.request(methods.agent.session.close, { sessionId });
     expect(fixture.close_project).toHaveBeenCalledWith("project-1");
+  });
+});
+
+it("忽略 SQLite 副文件不误报已产出译文，并保留回合错误诊断与参数前置校验", async () => {
+  using root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-sidecar-"));
+  const fixture = fixture_services({ output: false, sidecars: true });
+  const runtime = new AcpAgentBackendRuntime(fixture.services as never);
+  const updates: unknown[] = [];
+  const app = client({ name: "sidecar-test" }).onNotification(
+    methods.client.session.update,
+    ({ params }) => {
+      updates.push(params.update);
+    },
+  );
+
+  await app.connectWith(create_acp_agent_app(runtime), async (context) => {
+    await context.request(methods.agent.initialize, {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {},
+    });
+    const session = await context.request(methods.agent.session.new, {
+      cwd: root.path,
+      mcpServers: [],
+    });
+
+    await context.request(methods.agent.session.prompt, {
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "只读检查" }],
+    });
+    expect(updates).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "LinguaGacha turn completed." },
+      }),
+    );
+    expect(updates).not.toContainEqual(
+      expect.objectContaining({
+        content: expect.objectContaining({ title: "LinguaGacha output directory" }),
+      }),
+    );
+
+    vi.mocked(fixture.agent.run_to_completion).mockResolvedValueOnce({
+      status: "error",
+      usage: empty_snapshot().usage,
+      contextWindow: 128_000,
+      error: new Error("Upstream rate limit exceeded"),
+    });
+    await expect(
+      context.request(methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "触发失败" }],
+      }),
+    ).rejects.toMatchObject({
+      code: -32603,
+      message: expect.stringContaining("Upstream rate limit exceeded"),
+      data: { details: "Upstream rate limit exceeded" },
+    });
+  });
+});
+
+it("直接 runtime.close 会中止在途 prompt 并等待结算，MCP 启动失败不残留空会话目录", async () => {
+  using root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-direct-close-"));
+  const fixture = fixture_services();
+  const entered = Promise.withResolvers<void>();
+  let aborted = false;
+  vi.mocked(fixture.agent.run_to_completion).mockImplementationOnce(async (_text, signal) => {
+    entered.resolve();
+    await new Promise<void>((resolve) => {
+      signal.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    return { status: "stopped", usage: empty_snapshot().usage, contextWindow: null };
+  });
+  const runtime = new AcpAgentBackendRuntime(fixture.services as never);
+  const app = client({ name: "direct-close-client" });
+
+  await app.connectWith(create_acp_agent_app(runtime), async (context) => {
+    await context.request(methods.agent.initialize, {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {},
+    });
+    await expect(
+      context.request(methods.agent.session.new, {
+        cwd: root.path,
+        mcpServers: [
+          {
+            name: "broken",
+            command: path.join(root.path, "missing-mcp-binary"),
+            args: [],
+            env: [],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: -32603 });
+    const output_root = path.join(fs.realpathSync(root.path), "linguagacha-output");
+    expect(fs.existsSync(output_root) ? fs.readdirSync(output_root) : []).toEqual([]);
+
+    const session = await context.request(methods.agent.session.new, {
+      cwd: root.path,
+      mcpServers: [],
+    });
+    const prompt = context.request(methods.agent.session.prompt, {
+      sessionId: session.sessionId,
+      prompt: [{ type: "text", text: "运行中" }],
+    });
+    await entered.promise;
+    await runtime.close();
+    expect(aborted).toBe(true);
+    expect(fixture.close_project).toHaveBeenCalledWith("project-1");
+    await expect(prompt).resolves.toEqual({ stopReason: "cancelled" });
   });
 });
 
@@ -201,6 +356,7 @@ it("拒绝 root 外资源、活动回合外的第二个 session，并在连接�
         prompt: [{ type: "resource_link", uri: pathToFileURL(external).href, name: "outside" }],
       }),
     ).rejects.toMatchObject({ code: -32602 });
+    expect(fixture.create_project).not.toHaveBeenCalled();
 
     await context.request(methods.agent.session.prompt, {
       sessionId: first.sessionId,

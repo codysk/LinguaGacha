@@ -40,6 +40,7 @@ export interface AcpAgentRuntimeSession {
 
 /** 入站 ACP 与产品运行时之间的协议中性端口。 */
 export interface AcpAgentRuntime {
+  readonly agentVersion?: string | undefined;
   newSession(options: AcpAgentRuntimeSessionOptions): Promise<AcpAgentRuntimeSession>;
   close(): Promise<void>;
 }

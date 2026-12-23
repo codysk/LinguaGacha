@@ -2,7 +2,7 @@ import path from "node:path";
 import { Client, type CallToolResult, type Tool } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
-import type { McpServer, McpServerStdio } from "@agentclientprotocol/sdk";
+import { RequestError, type McpServer, type McpServerStdio } from "@agentclientprotocol/sdk";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 
 import { define_agent_tool } from "../agent/tool-definition";
@@ -23,12 +23,17 @@ export class AcpAgentMcpSessions {
       const names = new Set<string>();
       for (const declaration of declarations) {
         if (!("command" in declaration)) {
-          throw new Error(
+          throw RequestError.invalidParams(
+            { type: "type" in declaration ? declaration.type : "unknown" },
             `Unsupported MCP transport: ${"type" in declaration ? declaration.type : "unknown"}`,
           );
         }
-        if (names.has(declaration.name))
-          throw new Error(`Duplicate MCP server name: ${declaration.name}`);
+        if (names.has(declaration.name)) {
+          throw RequestError.invalidParams(
+            { name: declaration.name },
+            `Duplicate MCP server name: ${declaration.name}`,
+          );
+        }
         names.add(declaration.name);
         await sessions.connect_stdio(cwd, declaration);
       }
@@ -58,7 +63,10 @@ export class AcpAgentMcpSessions {
 
   private async connect_stdio(cwd: string, declaration: McpServerStdio): Promise<void> {
     if (!path.isAbsolute(declaration.command)) {
-      throw new Error(`MCP server command must be absolute: ${declaration.name}`);
+      throw RequestError.invalidParams(
+        { name: declaration.name, command: declaration.command },
+        `MCP server command must be absolute: ${declaration.name}`,
+      );
     }
     const client = new Client({ name: MCP_CLIENT_NAME, version: MCP_CLIENT_VERSION });
     const env = {

@@ -220,8 +220,8 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 `acp` 通过 stdio 提供稳定 ACP v1（Schema `v1.39.1`）Agent 服务，外部 Client 发送 `session/prompt`，内部仍由完整产品 `AgentService`、系统指令和技能完成回合。仓库原有 [acp](../src/backend/acp/) 是调用 Antigravity 的出站 Client，两者方向与生命周期独立。
 
 - **传输与入口**：`LinguaGacha --cli acp` 使用逐行 UTF-8 JSON-RPC；`stdout` 只能写协议帧，日志与启动错误写 `stderr`。Linux 无显示会话与 `agent` 共用 `--ozone-platform=headless` 前置门禁。
-- **协议范围**：实现 `initialize`、`session/options`、`session/new`、`session/set_config_option`、`session/prompt`、`session/cancel`、`session/close` 与 `session/update`；首版不声明 load/resume、额外目录、HTTP/SSE MCP、Client 文件系统或终端能力。`source_language` 与 `target_language` 是标准 session select option。Client 提供的 stdio MCP server 随 session 启动和初始化，其工具以 server 命名空间注册进产品 Agent，session 关闭时回收子进程。
-- **工程与文件根**：一个 ACP session 对应一个工程，多轮 prompt 继续同一工程。`session/new.cwd` 必须是现存绝对目录，同时作为唯一文件根与输出根；只接受该真实根内的本机 `file:` `resource_link`。工程、译图与其它成果保留在 `cwd/linguagacha-output/<sessionId>/`，session 关闭只卸载，不删除成果。
+- **协议范围**：实现 `initialize`、`session/options`、`session/new`、`session/set_config_option`、`session/prompt`、`session/cancel`、`session/close` 与 `session/update`；首版不声明 load/resume、额外目录、HTTP/SSE MCP、Client 文件系统或终端能力。`source_language` 与 `target_language` 是标准 session select option；模型与并发沿用桌面端全局配置，首版不通过 ACP `configOptions` 切换模型。Client 提供的 stdio MCP server 随 session 启动和初始化，其工具以 server 命名空间注册进产品 Agent，session 关闭时回收子进程。
+- **工程与文件根**：一个 ACP session 对应一个工程，多轮 prompt 继续同一工程。`session/new.cwd` 必须是现存绝对目录，同时作为唯一文件根与输出根；只接受该真实根内的本机 `file:` `resource_link`（首轮附带资源沿用默认翻译流程，后续轮次只附带文件引用）。工程、译图与其它成果保留在 `cwd/linguagacha-output/<sessionId>/`，session 关闭只卸载，不删除成果。
 - **事件投影**：产品 `AgentChatEvent` 的修订去重与快照恢复后映射到消息、思考、工具、计划、运行输出和上下文用量更新；完整条目只发送新增后缀，取消中的工具不伪造成功或失败。`session/prompt` 等真实回合和 update 队列全部收尾后才响应。
 - **双向交互**：Client 声明 `elicitation.form` 时，`ask_user` 用 `elicitation/create` 回答；不支持或无人回答时五分钟后沿用推荐第 1 项。`workspace_run` 每次用 `session/request_permission` 请求 `allow_once` 或 `reject_once`，不持久化授权。
 - **并发与关闭**：同 session 只允许一个 prompt，当前 Backend 同时只运行一个 ACP 产品回合，避免任务设置串扰。`session/cancel` 触发 `AgentService` 停止并等待模型、工具、工程写和宿主资源实际收尾；`session/close` 与连接 EOF 再卸载工程，最后逆序释放 Backend 和原生宿主。

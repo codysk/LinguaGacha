@@ -122,14 +122,28 @@ it("宿主回答器可直接恢复工具，无法回答时保留原等待与超�
   }
 });
 
-it("宿主回答器失败时拒绝当前工具且清除待回答状态", async () => {
+it("宿主回答器失败或返回非法选项时拒绝当前工具、清除待回答状态，且变更通知先于回答发起", async () => {
+  const order: string[] = [];
   const failure = new Error("client disconnected");
-  const coordinator = new AgentQuestionCoordinator(() => undefined, {
-    answer: async () => {
-      throw failure;
+  const coordinator = new AgentQuestionCoordinator(
+    () => {
+      order.push(`change:${coordinator.read_pending()?.id ?? "none"}`);
     },
-  });
+    {
+      answer: async (pending) => {
+        order.push(`answer:${pending.id}`);
+        if (pending.id === "host-error") throw failure;
+        return { kind: "option", optionId: "nonexistent" };
+      },
+    },
+  );
   await expect(coordinator.wait_for_answer("host-error", question)).rejects.toBe(failure);
+  expect(coordinator.read_pending()).toBeNull();
+  expect(order).toEqual(["change:host-error", "answer:host-error", "change:none"]);
+
+  await expect(coordinator.wait_for_answer("host-invalid", question)).rejects.toMatchObject({
+    code: "request.validation_failed",
+  });
   expect(coordinator.read_pending()).toBeNull();
 });
 

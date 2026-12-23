@@ -170,6 +170,23 @@ function reject_unsupported_session_parameters(params: {
       "Only stdio MCP servers are supported",
     );
   }
+  const seen_mcp_names = new Set<string>();
+  for (const server of params.mcpServers ?? []) {
+    if ("type" in server) continue;
+    if (seen_mcp_names.has(server.name)) {
+      throw RequestError.invalidParams(
+        { name: server.name },
+        `Duplicate MCP server name: ${server.name}`,
+      );
+    }
+    seen_mcp_names.add(server.name);
+    if (!path.isAbsolute(server.command)) {
+      throw RequestError.invalidParams(
+        { name: server.name, command: server.command },
+        `MCP server command must be absolute: ${server.name}`,
+      );
+    }
+  }
   if (params.systemPrompt !== undefined && params.systemPrompt !== null) {
     throw RequestError.invalidParams(undefined, "systemPrompt is not supported");
   }
@@ -217,7 +234,11 @@ export function create_acp_agent_app(runtime: AcpAgentRuntime): AgentApp {
       state.clientCapabilities = Object.freeze({ ...params.clientCapabilities });
       return {
         protocolVersion: PROTOCOL_VERSION,
-        agentInfo: { name: AGENT_NAME, title: "LinguaGacha", version: AGENT_VERSION },
+        agentInfo: {
+          name: AGENT_NAME,
+          title: "LinguaGacha",
+          version: runtime.agentVersion ?? AGENT_VERSION,
+        },
         agentCapabilities: {
           sessionCapabilities: { options: {}, close: {} },
         },

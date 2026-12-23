@@ -82,22 +82,22 @@ export class AgentQuestionCoordinator {
       this.pending.timeout = setTimeout(() => this.expire(tool_call_id), timeoutMs);
     }
     if (onAsked !== undefined) onAsked(this.pending.snapshot);
+    this.on_change();
     if (answer !== undefined) {
       const snapshot = this.read_pending()!;
-      void answer(snapshot, answer_signal).then(
-        (response) => {
+      void answer(snapshot, answer_signal)
+        .then((response) => {
           if (response === null || this.pending?.snapshot.id !== tool_call_id) return;
           this.resolve_question({ id: tool_call_id, response });
-        },
-        (error: unknown) => {
+        })
+        .catch((error: unknown) => {
+          // 宿主回答抛错或返回非法选项时统一清理待回答态，避免未处理拒绝并卡住超时。
           const pending = this.pending;
           if (pending === null || pending.snapshot.id !== tool_call_id) return;
           this.clear(pending);
           setImmediate(() => pending.reject(error));
-        },
-      );
+        });
     }
-    this.on_change();
     return promise;
   }
 
