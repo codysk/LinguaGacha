@@ -7,12 +7,16 @@ import {
 } from "../domain/language";
 import { DEFAULT_PROJECT_LANGUAGE_SETTINGS } from "../domain/project-settings";
 
-export type CLICommandName = "translate" | "agent";
+export type CLICommandName = "translate" | "agent" | "acp";
 
 export type CLIParseResult =
   | { kind: "help"; command?: CLICommandName }
   | { kind: "version" }
-  | { kind: "command"; command: CLICommandOptions | CLIAgentCommandOptions };
+  | { kind: "command"; command: CLICommandOptions | CLIAgentCommandOptions | CLIACPCommandOptions };
+
+export interface CLIACPCommandOptions {
+  command: "acp";
+}
 
 export interface CLICommandOptions {
   command: "translate";
@@ -68,11 +72,15 @@ export function parse_cli_args(argv: string[]): CLIParseResult {
   if (first_token === "--version") {
     return { kind: "version" };
   }
-  if (first_token !== "translate" && first_token !== "agent") {
+  if (first_token !== "translate" && first_token !== "agent" && first_token !== "acp") {
     throw new CLIUsageError(`Unknown command: ${first_token}`);
   }
   if (tokens.includes("--help")) {
     return { kind: "help", command: first_token };
+  }
+  if (first_token === "acp") {
+    if (tokens.length > 0) throw new CLIUsageError(`Unknown option: ${tokens[0]}`);
+    return { kind: "command", command: { command: "acp" } };
   }
   if (first_token === "agent") {
     return { kind: "command", command: parse_agent_command_options(tokens) };

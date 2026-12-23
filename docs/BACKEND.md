@@ -205,7 +205,7 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 
 `agent` 把输入交给产品 Agent，发送与 GUI 拖入来源相同的默认指令（识别来源 → 提取术语 → 翻译 → 审校 → 导出），由模型按技能描述选用 `image` 等技能。
 
-- **共享组合根**：[agent-backend-bootstrap](../src/backend/bootstrap/agent-backend-bootstrap.ts) 是 Backend 与 Agent 的唯一共享装配，GUI 在其上叠加 Gateway 与 SSE，CLI 直接驱动服务。CLI 只能经该文件触达 Agent，其余路径不得到达 `src/backend/agent` 或 `src/backend/api`，由 `backend-rules.mjs` 的 CLI 依赖边界强制。
+- **共享组合根**：[agent-runtime-host](../src/backend/bootstrap/agent-runtime-host.ts) 是 Backend 与 Agent 的唯一共享装配，GUI 在其上叠加 Gateway 与 SSE，CLI `agent` 直接驱动服务，CLI `acp` 经 [acp-agent-runtime-host](../src/backend/bootstrap/acp-agent-runtime-host.ts) 叠加协议适配。CLI 只能经这两个精确入口触达 Agent，其余路径不得到达 `src/backend/agent` 或 `src/backend/api`，由 `backend-rules.mjs` 的 CLI 依赖边界强制。
 - **宿主端口**：后端在 CLI 当前进程内，绘字与转码宿主直接注入而不经 `MessagePort`；`openDirectory` 与 `pickSavePath` 只由用户点击触发，无人值守时为空实现。
 - **无头绘字**：漫画绘字依赖 Chromium 离屏窗口。Linux 无显示会话时须由调用方以 `--ozone-platform=headless` 启动主程序；Ozone 平台在进程启动时选定，入口内追加为时已晚，也无法自行重启（重启会脱离 CLI 进程链，退出码与 `stdout` 传不回调用方）。`agent` 命令启动前检测显示会话，缺失该参数时不启动后端，向 `stderr` 输出完整可复制的命令行并返回 1。
 - **工程保留**：与 `translate` 不同，`agent` 在 `--output-dir` 下创建具名工程并保留，译图与 `.lg` 留在原处，可在 GUI 中打开接续审校或重译；输出目录须已存在。
@@ -214,3 +214,15 @@ GUI 的未命名工程是 `userdata/projects` 下的真实 `.lg`，全局至多�
 - **完成判定**：批量工具在回合内同步等待，排队输入在同一次运行内排空，`AgentChatSnapshot.state` 回到 `idle` 即本轮结束；结果以最后一条用户消息条目的状态为准，失败时附带本轮错误工具输出。
 - **机器协议**：`agent.chat_event` 的 `chat_update` 转成 `agent_progress` 事件，带当前阶段 `doing`、最近 5 个工具调用（`tool` / `running` 或终态）、`run_output` 末行与 `pending_question`，按内容去重；`finished` 的 `result` 携带 `project_id`、`project_path` 与 `output_dir` 供调用方接续。
 - **中断**：首次 `SIGINT` / `SIGTERM` 只请求停止并等收尾，再次中断才立即退出。
+
+### ACP Agent 服务端
+
+`acp` 通过 stdio 提供稳定 ACP v1（Schema `v1.39.1`）Agent 服务，外部 Client 发送 `session/prompt`，内部仍由完整产品 `AgentService`、系统指令和技能完成回合。仓库原有 [acp](../src/backend/acp/) 是调用 Antigravity 的出站 Client，两者方向与生命周期独立。
+
+- **传输与入口**：`LinguaGacha --cli acp` 使用逐行 UTF-8 JSON-RPC；`stdout` 只能写协议帧，日志与启动错误写 `stderr`。Linux 无显示会话与 `agent` 共用 `--ozone-platform=headless` 前置门禁。
+- **协议范围**：实现 `initialize`、`session/options`、`session/new`、`session/set_config_option`、`session/prompt`、`session/cancel`、`session/close` 与 `session/update`；首版不声明 load/resume、额外目录、HTTP/SSE MCP、Client 文件系统或终端能力。`source_language` 与 `target_language` 是标准 session select option。Client 提供的 stdio MCP server 随 session 启动和初始化，其工具以 server 命名空间注册进产品 Agent，session 关闭时回收子进程。
+- **工程与文件根**：一个 ACP session 对应一个工程，多轮 prompt 继续同一工程。`session/new.cwd` 必须是现存绝对目录，同时作为唯一文件根与输出根；只接受该真实根内的本机 `file:` `resource_link`。工程、译图与其它成果保留在 `cwd/linguagacha-output/<sessionId>/`，session 关闭只卸载，不删除成果。
+- **事件投影**：产品 `AgentChatEvent` 的修订去重与快照恢复后映射到消息、思考、工具、计划、运行输出和上下文用量更新；完整条目只发送新增后缀，取消中的工具不伪造成功或失败。`session/prompt` 等真实回合和 update 队列全部收尾后才响应。
+- **双向交互**：Client 声明 `elicitation.form` 时，`ask_user` 用 `elicitation/create` 回答；不支持或无人回答时五分钟后沿用推荐第 1 项。`workspace_run` 每次用 `session/request_permission` 请求 `allow_once` 或 `reject_once`，不持久化授权。
+- **并发与关闭**：同 session 只允许一个 prompt，当前 Backend 同时只运行一个 ACP 产品回合，避免任务设置串扰。`session/cancel` 触发 `AgentService` 停止并等待模型、工具、工程写和宿主资源实际收尾；`session/close` 与连接 EOF 再卸载工程，最后逆序释放 Backend 和原生宿主。
+- **安全边界**：ACP root set 不是操作系统沙箱，`workspace_run` 仍以当前系统账户执行。本入口面向本机受信任 Client；工程根外路径被拒绝，敏感脚本仍依赖逐次权限确认。

@@ -1,6 +1,10 @@
-import type { LocaleKey, TextResolver } from "@shared/i18n";
-import { format_agent_reference } from "@shared/agent-reference";
-import type { AgentInputRequest } from "@frontend/app/navigation/types";
+import type { LocaleKey, TextResolver } from "./i18n";
+import { format_agent_reference } from "./agent-reference";
+
+export type AgentInputRequest = Readonly<{
+  text: string;
+  selection?: Readonly<{ from: number; to: number }>;
+}>;
 
 type AgentInputStep = Readonly<{ label_key: LocaleKey; skill: string }>;
 
@@ -38,6 +42,15 @@ export function format_agent_path_request(
       selection: { from: prompt.length + 1, to: prompt.length + 1 + placeholder.length },
     }),
   };
+}
+
+export function format_agent_translation_text(
+  t: TextResolver,
+  paths: readonly string[],
+  prompt = t("app.agent_input.import_sources"),
+): string {
+  return format_agent_path_request(t, prompt, paths, format_agent_input_steps(t, TRANSLATION_STEPS))
+    .text;
 }
 
 /** 拖入素材和侧栏新建共用翻译指令，路径为空时交给编辑器选中占位行。 */

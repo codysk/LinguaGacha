@@ -8,16 +8,14 @@ import { build_cli_help } from "./cli-output";
 
 const run_cli_command_mock = vi.hoisted(() => vi.fn());
 const run_cli_agent_command_mock = vi.hoisted(() => vi.fn());
+const run_cli_acp_command_mock = vi.hoisted(() => vi.fn());
 vi.mock("./cli-runner", () => ({
   run_cli_command: run_cli_command_mock,
   run_cli_agent_command: run_cli_agent_command_mock,
+  run_cli_acp_command: run_cli_acp_command_mock,
 }));
 
-import {
-  needs_headless_switch,
-  run_cli_entry,
-  type CLIEntryHost,
-} from "./cli-entry";
+import { needs_headless_switch, run_cli_entry, type CLIEntryHost } from "./cli-entry";
 
 const EXEC: BackendWorkerExecution = { kind: "in_process" };
 const TRANSLATE_ARGV = [
@@ -37,6 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   run_cli_command_mock.mockReset();
   run_cli_agent_command_mock.mockReset();
+  run_cli_acp_command_mock.mockReset();
 });
 
 function capture(stream: NodeJS.WriteStream): string[] {
@@ -82,7 +81,11 @@ describe("run_cli_entry", () => {
 
   it("Linux 无显示会话时 agent 命令不启动运行器，输出含 Ozone 参数的完整命令行并返回 1", async () => {
     // Chromium 会经 XDG_RUNTIME_DIR 发现 Wayland，仅空 DISPLAY 不足以判定无显示。
-    const linux_headless = host("linux", { DISPLAY: "", WAYLAND_DISPLAY: "", XDG_RUNTIME_DIR: "/run/user/1000" });
+    const linux_headless = host("linux", {
+      DISPLAY: "",
+      WAYLAND_DISPLAY: "",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+    });
     const stderr = capture(process.stderr);
 
     expect(await run_cli_entry(AGENT_ARGV, "E:/App", EXEC, linux_headless)).toBe(1);
@@ -106,22 +109,43 @@ describe("run_cli_entry", () => {
     expect(run_cli_agent_command_mock).toHaveBeenCalledOnce();
   });
 
+  it("acp 与 agent 共用 Linux headless 门禁，放行后进入独立协议运行器", async () => {
+    const linux_headless = host("linux", { DISPLAY: "", WAYLAND_DISPLAY: "", XDG_RUNTIME_DIR: "" });
+    const stderr = capture(process.stderr);
+    expect(await run_cli_entry(["acp"], "E:/App", EXEC, linux_headless)).toBe(1);
+    expect(stderr.join("")).toContain("--ozone-platform=headless --cli acp");
+    expect(run_cli_acp_command_mock).not.toHaveBeenCalled();
+
+    run_cli_acp_command_mock.mockResolvedValueOnce(0);
+    expect(
+      await run_cli_entry(
+        ["acp"],
+        "E:/App",
+        EXEC,
+        host("linux", linux_headless.env, ["app", "--ozone-platform=headless", "--cli"]),
+      ),
+    ).toBe(0);
+    expect(run_cli_acp_command_mock).toHaveBeenCalledExactlyOnceWith("E:/App", EXEC);
+  });
+
   it("有显示会话或非 Linux 平台时 agent 命令直接进入运行器", async () => {
     run_cli_agent_command_mock.mockResolvedValue(undefined);
-    expect(
-      await run_cli_entry(AGENT_ARGV, "E:/App", EXEC, host("linux", { DISPLAY: ":0" })),
-    ).toBe(0);
+    expect(await run_cli_entry(AGENT_ARGV, "E:/App", EXEC, host("linux", { DISPLAY: ":0" }))).toBe(
+      0,
+    );
     expect(
       await run_cli_entry(
         AGENT_ARGV,
         "E:/App",
         EXEC,
-        host("linux", { DISPLAY: "", WAYLAND_DISPLAY: "wayland-0", XDG_RUNTIME_DIR: "/run/user/1000" }),
+        host("linux", {
+          DISPLAY: "",
+          WAYLAND_DISPLAY: "wayland-0",
+          XDG_RUNTIME_DIR: "/run/user/1000",
+        }),
       ),
     ).toBe(0);
-    expect(
-      await run_cli_entry(AGENT_ARGV, "E:/App", EXEC, host("win32", {})),
-    ).toBe(0);
+    expect(await run_cli_entry(AGENT_ARGV, "E:/App", EXEC, host("win32", {}))).toBe(0);
     expect(run_cli_agent_command_mock).toHaveBeenCalledTimes(3);
   });
 });
@@ -153,7 +177,9 @@ describe("needs_headless_switch", () => {
       ),
     ).toBe(false);
     expect(needs_headless_switch("linux", no_display, ["--ozone-platform=headless"])).toBe(false);
-    expect(needs_headless_switch("linux", no_display, ["--ozone-platform", "headless"])).toBe(false);
+    expect(needs_headless_switch("linux", no_display, ["--ozone-platform", "headless"])).toBe(
+      false,
+    );
     expect(needs_headless_switch("win32", no_display, [])).toBe(false);
     expect(needs_headless_switch("darwin", no_display, [])).toBe(false);
   });

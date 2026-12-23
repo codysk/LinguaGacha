@@ -17,6 +17,7 @@
     "typecheck": "tsrs -b --fast false"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "2.16.0",
     "@base-ui/react": "^1.10.0",
     "@chenglou/pretext": "^1.0.0",
     "@codemirror/commands": "^6.11.2",
@@ -37,6 +38,7 @@
     "@floating-ui/react-dom": "^2.1.10",
     "@hono/node-server": "^2.1.13",
     "@lezer/highlight": "^1.2.5",
+    "@modelcontextprotocol/client": "2.6.0",
     "@ruby/prism": "^2.3.0",
     "@streamdown/cjk": "^1.0.7",
     "@streamdown/math": "^1.1.0",
@@ -96,7 +98,8 @@
     "web-tree-sitter": "^0.27.3",
     "wrap-ansi": "^11.0.0",
     "write-excel-file": "^4.1.21",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "zod": "4.6.7"
   },
   "backendParserPackages": [
     "@ruby/prism",

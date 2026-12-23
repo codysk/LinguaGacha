@@ -9,7 +9,7 @@ import {
   type AgentPendingQuestion,
 } from "../../shared/agent";
 import { format_i18n_message, type LocaleKey } from "../../shared/i18n";
-import { format_agent_reference } from "../../shared/agent-reference";
+import { format_agent_translation_text } from "../../shared/agent-input-steps";
 import {
   is_json_record,
   read_json_record,
@@ -30,10 +30,7 @@ type CLIJobStatusReporter = Pick<
 export interface CLIAgentJobProject {
   agent: {
     get_snapshot(): AgentChatSnapshot;
-    input_command(
-      kind: "send",
-      request: JsonRecord,
-    ): Promise<{ revision: number; status: string }>;
+    input_command(kind: "send", request: JsonRecord): Promise<{ revision: number; status: string }>;
   };
   gate: { subscribe(listener: () => void): () => void };
 }
@@ -173,7 +170,13 @@ export async function run_cli_agent_job(
         : failures.length === 1 && turn_error === null
           ? failures[0]
           : new AggregateError([...failures, ...(turn_error === null ? [] : [turn_error])]);
-    status_reporter.emit_finished("error", error, [], undefined, build_result(output_dir, project_id));
+    status_reporter.emit_finished(
+      "error",
+      error,
+      [],
+      undefined,
+      build_result(output_dir, project_id),
+    );
     return { status: "error", projectId: project_id, error };
   }
   if (project_id === null) {
@@ -182,7 +185,13 @@ export async function run_cli_agent_job(
     status_reporter.emit_finished("error", error);
     return { status: "error", projectId: null, error };
   }
-  status_reporter.emit_finished("done", undefined, [], undefined, build_result(output_dir, project_id));
+  status_reporter.emit_finished(
+    "done",
+    undefined,
+    [],
+    undefined,
+    build_result(output_dir, project_id),
+  );
   return { status: "done", projectId: project_id };
 }
 
@@ -200,24 +209,15 @@ function build_result(output_dir: string, project_id: string | null): Record<str
  */
 export function build_cli_agent_request(command: CLIAgentCommandOptions): string {
   const t = (key: LocaleKey) => format_i18n_message("zh-CN", key);
-  const references = command.inputPaths
-    .map((input) => format_agent_reference({ kind: "file", path: path.resolve(input) }))
-    .join("\n");
   const prompt =
     command.promptPath === null
       ? t("app.agent_input.import_sources")
       : read_prompt_text(command.promptPath);
-  const steps = [
-    ["app.agent_input.steps.glossary", "glossary"],
-    ["app.agent_input.steps.translate", "translation"],
-    ["app.agent_input.steps.review", "translation"],
-    ["app.translation_export.action", "project-operation"],
-  ] as const satisfies readonly (readonly [LocaleKey, string])[];
-  const step_lines = steps.map(
-    ([label_key, skill], index) =>
-      `${index + 1}. ${t(label_key)} ${format_agent_reference({ kind: "skill", name: skill })}`,
+  return format_agent_translation_text(
+    t,
+    command.inputPaths.map((input) => path.resolve(input)),
+    prompt,
   );
-  return `${prompt}\n${references}\n\n${t("app.agent_input.steps_intro")}\n${step_lines.join("\n")}`;
 }
 
 /** Agent 提问时没有提问卡片，把问题与到期采用的默认选项写到 stderr 供值守人员查看。 */
@@ -231,7 +231,10 @@ export function report_agent_question(question: AgentPendingQuestion): void {
 
 /** 提示词文件统一去掉 BOM 与首尾空白。 */
 function read_prompt_text(file_path: string): string {
-  return fs.read_text_file(file_path, "utf-8").replace(/^\uFEFF/u, "").trim();
+  return fs
+    .read_text_file(file_path, "utf-8")
+    .replace(/^\uFEFF/u, "")
+    .trim();
 }
 
 /**

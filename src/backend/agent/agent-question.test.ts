@@ -97,6 +97,42 @@ it("注入等待期限后到期采用第 1 项，回答、取消与中止都先�
   }
 });
 
+it("宿主回答器可直接恢复工具，无法回答时保留原等待与超时回退", async () => {
+  vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
+  try {
+    const responses: Array<AgentPendingQuestion["id"]> = [];
+    const coordinator = new AgentQuestionCoordinator(() => undefined, {
+      timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
+      answer: async (pending) => {
+        responses.push(pending.id);
+        return pending.id === "host" ? { kind: "option", optionId: "all" } : null;
+      },
+    });
+
+    await expect(coordinator.wait_for_answer("host", question)).resolves.toEqual({
+      outcome: "selected",
+      optionId: "all",
+    });
+    const fallback = coordinator.wait_for_answer("fallback", question);
+    await vi.advanceTimersByTimeAsync(AGENT_QUESTION_TIMEOUT_MS);
+    await expect(fallback).resolves.toEqual({ outcome: "selected", optionId: "safe" });
+    expect(responses).toEqual(["host", "fallback"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("宿主回答器失败时拒绝当前工具且清除待回答状态", async () => {
+  const failure = new Error("client disconnected");
+  const coordinator = new AgentQuestionCoordinator(() => undefined, {
+    answer: async () => {
+      throw failure;
+    },
+  });
+  await expect(coordinator.wait_for_answer("host-error", question)).rejects.toBe(failure);
+  expect(coordinator.read_pending()).toBeNull();
+});
+
 it("未注入等待期限时提问一直等到回答，保持有提问卡片的 GUI 行为不变", async () => {
   vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
   try {

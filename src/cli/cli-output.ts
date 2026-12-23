@@ -12,10 +12,12 @@ function build_global_help_text(executable_name: string): string {
 命令 | Commands:
   translate              执行翻译任务 | Run translation task
   agent                  交给 Agent 按 GUI 默认流程处理 | Run the Agent with the GUI default flow
+  acp                    以 stdio 启动 ACP Agent 服务 | Serve the ACP Agent over stdio
 
 示例 | Samples:
   ${executable_name} translate --input <文件或目录 | file-or-dir> --output-dir <目录 | dir> --target-language <语言码 | code>
   ${executable_name} agent --input <漫画目录 | manga-dir> --output-dir <目录 | dir>
+  ${executable_name} acp
 
 更多说明 | More Info:
   https://github.com/neavo/LinguaGacha/wiki/CLIMode
@@ -83,6 +85,21 @@ function build_agent_help_text(executable_name: string): string {
 `;
 }
 
+function build_acp_help_text(executable_name: string): string {
+  return `用法 | Usage:
+  ${executable_name} acp
+
+说明 | Notes:
+  通过 stdin/stdout 提供 ACP v1 NDJSON JSON-RPC；stdout 不输出日志。
+  Serves ACP v1 NDJSON JSON-RPC over stdin/stdout; stdout contains protocol frames only.
+  session/new 的 cwd 是会话文件根与输出根，成果保留在 cwd/linguagacha-output/<sessionId>/。
+  session/new cwd is the session file/output root; results remain under cwd/linguagacha-output/<sessionId>/.
+  无桌面的 Linux 服务器须以 --ozone-platform=headless 启动。
+  On a headless Linux server start the executable with --ozone-platform=headless.
+
+`;
+}
+
 /**
  * 输出 CLI 帮助文本；命令帮助只展示当前命令需要的参数。
  */
@@ -92,6 +109,7 @@ export function build_cli_help(
 ): string {
   const executable_name = resolve_cli_executable_name(platform);
   if (command === "agent") return build_agent_help_text(executable_name);
+  if (command === "acp") return build_acp_help_text(executable_name);
   return command === undefined
     ? build_global_help_text(executable_name)
     : build_command_help_text(executable_name);
@@ -117,7 +135,12 @@ function resolve_cli_executable_name(platform: NodeJS.Platform): string {
 export function build_headless_hint(platform: NodeJS.Platform, argv: readonly string[]): string {
   const executable = resolve_cli_executable_name(platform).split(" ");
   const quoted = argv.map((arg) => (/\s/u.test(arg) ? JSON.stringify(arg) : arg));
-  const command = [...executable.slice(0, -1), "--ozone-platform=headless", ...executable.slice(-1), ...quoted];
+  const command = [
+    ...executable.slice(0, -1),
+    "--ozone-platform=headless",
+    ...executable.slice(-1),
+    ...quoted,
+  ];
   return [
     "未检测到显示会话。绘字需要 Chromium，在无桌面的 Linux 服务器上须以 Ozone headless 平台启动。",
     "No display session found. Rendering text into images needs Chromium, which must start with the Ozone headless platform on a headless Linux server.",

@@ -3,7 +3,7 @@ import type { ToolRegistration } from "@earendil-works/pi-durable";
 
 import { NPM_DESCRIPTION } from "../npm/description";
 import { format_project_typescript_api } from "../project/api-description";
-import { agent_tool_result, define_agent_tool } from "../tool-definition";
+import { AgentToolError, agent_tool_result, define_agent_tool } from "../tool-definition";
 import { UV_DESCRIPTION } from "../uv/description";
 import { AGENT_WORKSPACE_PATHS } from "../workspace/paths";
 import { format_agent_workspace_typescript_api } from "../workspace/runtime/api-description";
@@ -32,6 +32,10 @@ export function create_agent_workspace_run_tool(options: {
     request: Readonly<{ script: string; timeoutMs: number; callId: string }>, // `callId` 关联界面上的工具条目
     signal: AbortSignal,
   ) => ReturnType<AgentWorkspacePort["run"]>;
+  authorize?: (
+    request: Readonly<{ script: string; timeoutMs: number; callId: string }>,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
   refresh_skills: () => Promise<unknown>;
 }): ToolRegistration {
   return define_agent_tool({
@@ -135,19 +139,18 @@ export function create_agent_workspace_run_tool(options: {
       // SDK 未提供 signal 时仍传入永不取消的标准信号，服务端口无需处理双态。
       const effective_signal = signal ?? new AbortController().signal;
       effective_signal.throwIfAborted();
-      const outcome = await options
-        .run(
-          {
-            script: params.script,
-            timeoutMs: (params.timeout_seconds ?? defaultTimeoutSeconds) * 1000,
-            callId: api.callId,
-          },
-          effective_signal,
-        )
-        .then(
-          (value) => ({ ok: true as const, value }),
-          (error: unknown) => ({ ok: false as const, error }),
-        );
+      const timeout_ms = (params.timeout_seconds ?? defaultTimeoutSeconds) * 1000;
+      const request = { script: params.script, timeoutMs: timeout_ms, callId: api.callId };
+      if (
+        options.authorize !== undefined &&
+        !(await options.authorize(request, effective_signal))
+      ) {
+        throw new AgentToolError({ code: "permission_denied" });
+      }
+      const outcome = await options.run(request, effective_signal).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
       // 失败脚本也可能已写入技能。刷新失败时保留执行主因及完整原因链。
       try {
         await options.refresh_skills();

@@ -141,13 +141,10 @@ function create_cli_dependency_rule() {
       const forbidden_files = [
         path.join(context.project_root, "src", "backend", "project", "project-write-store"),
       ];
-      const agent_entry = path.join(
-        context.project_root,
-        "src",
-        "backend",
-        "bootstrap",
-        "agent-backend-bootstrap",
-      );
+      const agent_entries = new Set([
+        path.join(context.project_root, "src", "backend", "bootstrap", "agent-runtime-host"),
+        path.join(context.project_root, "src", "backend", "bootstrap", "acp-agent-runtime-host"),
+      ]);
       const source_by_module_path = index_source_module_paths(context.files);
       const cli_files = context.files.filter(is_cli_production_source);
       for (const file_path of cli_files) {
@@ -175,7 +172,7 @@ function create_cli_dependency_rule() {
           forbidden_runtime_roots,
           visited,
           {
-            agent_entry,
+            agent_entries,
             agent_root: path.join(context.project_root, "src", "backend", "agent"),
             api_root,
           },
@@ -213,9 +210,8 @@ function collect_reachable_forbidden_imports(
   for (const import_entry of context.read_imports(file_path)) {
     const target = context.resolve_import(file_path, import_entry.specifier);
     if (target === null) continue;
-    const is_agent_root =
-      exemptions !== undefined && is_path_inside(target, exemptions.agent_root);
-    const enters_agent_entry = exemptions !== undefined && target === exemptions.agent_entry;
+    const is_agent_root = exemptions !== undefined && is_path_inside(target, exemptions.agent_root);
+    const enters_agent_entry = exemptions !== undefined && exemptions.agent_entries.has(target);
     if (
       forbidden_roots.some((root) => is_path_inside(target, root)) &&
       // 只有经共享 Agent 组合根进入时放行 Agent 实现，API 适配层在任何路径上都禁止。
