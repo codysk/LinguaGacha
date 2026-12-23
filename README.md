@@ -79,6 +79,18 @@
 - 获取一个可靠的 AI 大模型接口，比如 [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeek) ]
 - 启动应用，将 `待翻译的文件或文件夹` 拖入 `AGENT` 输入框，按下回车！
 
+## 🔌 ACP 接入（其他 Agent 调用）
+- `LinguaGacha` 支持通过 **ACP v1**（stdio NDJSON JSON-RPC）作为 Agent 服务端被其他 Agent 或 ACP Client 调用，直接复用完整的产品 Agent、技能体系与桌面端模型配置：
+  - Windows：`cli.exe acp`
+  - macOS：`LinguaGacha --cli acp`
+  - Linux（桌面 / 无头服务器）：`./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- 仓库已提供面向外部 Agent 的标准技能包：[skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)，涵盖启动参数、ACP 会话与语言配置、`resource_link` 约束、`session/request_permission` 与 `elicitation/create` 双向交互以及产出目录（`<cwd>/linguagacha-output/<sessionId>/`）说明
+- 无 GUI 环境（服务器 / 容器 / 纯终端 Agent）可按 [无 GUI 安装与配置指南](./skills/linguagacha-acp/references/setup.md) 或直接运行零依赖配置向导脚本完成模型配置与 ACP 握手验证：
+  - 交互向导：`node skills/linguagacha-acp/scripts/setup.mjs`
+  - 非交互配置与校验：`node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` 与 `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- 接入方式：
+  - 将 `skills/linguagacha-acp/` 复制到你的 Agent 技能目录（如 `~/.claude/skills/`、`~/.codex/skills/`、`.agents/skills/` 等），或直接在提示词中引用 [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)
+
 ## 📝 使用教程
 - **入门**
   - [基础教程](https://github.com/neavo/LinguaGacha/wiki/BasicTutorial)　`👈 手把手教学，有手就行，新手必看`

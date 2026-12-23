@@ -82,6 +82,18 @@
 - Obtenha acesso a uma API de modelo de IA confiável, como [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeekEN) ]
 - Abra o aplicativo, arraste os `arquivos ou pastas que deseja traduzir` para o campo de entrada do `AGENTE` e pressione Enter!
 
+## 🔌 Integração ACP (Para Outros Agentes)
+- O `LinguaGacha` pode atuar como um servidor de agente **ACP v1** via stdio (NDJSON JSON-RPC), permitindo que agentes externos e clientes ACP deleguem fluxos de tradução usando o Agente completo, as habilidades integradas e a configuração de modelos do desktop:
+  - Windows: `cli.exe acp`
+  - macOS: `LinguaGacha --cli acp`
+  - Linux (desktop / servidor headless): `./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- Uma skill pronta para agentes está disponível em [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md), cobrindo parâmetros de inicialização, opções de sessão e idioma ACP, regras de `resource_link`, tratamento de `session/request_permission` e `elicitation/create` e diretório de saída (`<cwd>/linguagacha-output/<sessionId>/`)
+- Para ambientes sem GUI (servidores, contêineres ou agentes somente em terminal), consulte o [Guia de Instalação e Configuração Headless](./skills/linguagacha-acp/references/setup.md) ou execute o script assistente sem dependências:
+  - Assistente interativo: `node skills/linguagacha-acp/scripts/setup.mjs`
+  - Configuração não interativa e verificação de handshake: `node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` e `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- Como usar:
+  - Copie `skills/linguagacha-acp/` para o diretório de skills do seu agente (ex.: `~/.claude/skills/`, `~/.codex/skills/`, `.agents/skills/`) ou referencie [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md) diretamente
+
 ## 📝 Guia do Usuário
 - **Primeiros Passos**
   - [Tutorial Básico](https://github.com/neavo/LinguaGacha/wiki/BasicTutorialEN)　`👈 Tutorial passo a passo, leitura obrigatória para iniciantes`

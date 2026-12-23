@@ -82,6 +82,18 @@
 - [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeekEN) ] など、信頼できる AI モデル API を用意してください
 - アプリを起動し、`翻訳したいファイルやフォルダー` を `AGENT` の入力欄にドラッグして Enter キーを押してください！
 
+## 🔌 ACP 連携（他の Agent からの利用）
+- `LinguaGacha` は stdio（NDJSON JSON-RPC）経由で **ACP v1** Agent サーバーとして動作でき、外部の Agent や ACP Client から製品版 Agent・内蔵スキル・デスクトップ側のモデル設定をそのまま利用して翻訳を委譲できます：
+  - Windows：`cli.exe acp`
+  - macOS：`LinguaGacha --cli acp`
+  - Linux（デスクトップ / ヘッドレスサーバー）：`./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- 外部 Agent 向けの標準スキルを [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md) に用意しています。起動オプション、ACP セッションと言語設定、`resource_link` の制約、`session/request_permission`・`elicitation/create` の双方向処理、出力先（`<cwd>/linguagacha-output/<sessionId>/`）を網羅しています
+- GUI のない環境（サーバー・コンテナ・ターミナル専用 Agent）では、[ヘッドレス導入・設定ガイド](./skills/linguagacha-acp/references/setup.md) または依存関係不要のセットアップスクリプトを利用できます：
+  - 対話ウィザード：`node skills/linguagacha-acp/scripts/setup.mjs`
+  - 非対話設定と接続確認：`node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` および `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- 導入方法：
+  - `skills/linguagacha-acp/` を利用中の Agent のスキルディレクトリ（`~/.claude/skills/`、`~/.codex/skills/`、`.agents/skills/` など）にコピーするか、プロンプトから [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md) を直接参照してください
+
 ## 📝 使い方チュートリアル
 - **はじめに**
   - [基本チュートリアル](https://github.com/neavo/LinguaGacha/wiki/BasicTutorialEN)　`👈 手順に沿って学べる、初心者必読のチュートリアル`

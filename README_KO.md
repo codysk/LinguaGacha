@@ -79,6 +79,18 @@
 - [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeek) ]과 같은 신뢰할 수 있는 AI 모델 API를 준비합니다
 - 앱을 실행한 뒤 `번역할 파일이나 폴더`를 `AGENT` 입력창으로 드래그하고 Enter를 누르세요!
 
+## 🔌 ACP 연동 (다른 Agent에서 호출)
+- `LinguaGacha`는 stdio(NDJSON JSON-RPC) 기반 **ACP v1** Agent 서버로 동작하여, 외부 Agent나 ACP Client가 데스크톱 모델 설정과 전체 제품 Agent·스킬을 그대로 활용해 번역 작업을 위임할 수 있습니다:
+  - Windows: `cli.exe acp`
+  - macOS: `LinguaGacha --cli acp`
+  - Linux (데스크톱 / 헤드리스 서버): `./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- 외부 Agent용 표준 스킬을 [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)에서 제공합니다. 실행 옵션, ACP 세션 및 언어 설정, `resource_link` 규칙, `session/request_permission` 및 `elicitation/create` 양방향 처리, 출력 경로(`<cwd>/linguagacha-output/<sessionId>/`)를 다룹니다
+- GUI가 없는 환경(서버, 컨테이너, 터미널 전용 Agent)에서는 [헤드리스 설치 및 설정 가이드](./skills/linguagacha-acp/references/setup.md) 또는 무의존성 설정 마법사 스크립트를 사용할 수 있습니다:
+  - 대화형 마법사: `node skills/linguagacha-acp/scripts/setup.mjs`
+  - 비대화형 설정 및 핸드셰이크 검증: `node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` 및 `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- 사용 방법:
+  - `skills/linguagacha-acp/`를 사용 중인 Agent의 스킬 디렉터리(예: `~/.claude/skills/`, `~/.codex/skills/`, `.agents/skills/`)로 복사하거나 [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)를 직접 참조하세요
+
 ## 📝 사용 안내
 - **입문**
   - [기초 튜토리얼](https://github.com/neavo/LinguaGacha/wiki/BasicTutorial)　`👈 누구나 따라 할 수 있는 단계별 안내, 초보자 필독`

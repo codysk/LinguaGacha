@@ -79,6 +79,18 @@
 - Chuẩn bị một API mô hình AI đáng tin cậy, ví dụ như [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeekEN) ]
 - Mở ứng dụng, kéo `tệp hoặc thư mục cần dịch` vào ô nhập của `AGENT` rồi nhấn Enter!
 
+## 🔌 Tích hợp ACP (Cho các Agent khác)
+- `LinguaGacha` có thể chạy như một máy chủ Agent **ACP v1** qua stdio (NDJSON JSON-RPC), cho phép các Agent bên ngoài và ACP Client ủy thác tác vụ dịch thuật với đầy đủ Agent sản phẩm, bộ kỹ năng tích hợp và cấu hình mô hình từ bản desktop:
+  - Windows: `cli.exe acp`
+  - macOS: `LinguaGacha --cli acp`
+  - Linux (desktop / máy chủ headless): `./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- Skill tiêu chuẩn dành cho Agent bên ngoài nằm tại [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md), bao gồm tham số khởi chạy, tùy chọn phiên và ngôn ngữ ACP, quy tắc `resource_link`, xử lý `session/request_permission` & `elicitation/create`, cùng thư mục đầu ra (`<cwd>/linguagacha-output/<sessionId>/`)
+- Với môi trường không có GUI (máy chủ, container hoặc Agent chỉ dùng terminal), hãy xem [Hướng dẫn cài đặt & cấu hình không GUI](./skills/linguagacha-acp/references/setup.md) hoặc chạy script trợ lý không phụ thuộc ngoài:
+  - Trợ lý tương tác: `node skills/linguagacha-acp/scripts/setup.mjs`
+  - Cấu hình không tương tác & kiểm tra bắt tay ACP: `node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` và `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- Cách sử dụng:
+  - Sao chép `skills/linguagacha-acp/` vào thư mục skill của Agent bạn dùng (ví dụ `~/.claude/skills/`, `~/.codex/skills/`, `.agents/skills/`) hoặc dẫn trực tiếp tới [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)
+
 ## 📝 Hướng dẫn sử dụng
 - **Bắt đầu**
   - [Hướng dẫn cơ bản](https://github.com/neavo/LinguaGacha/wiki/BasicTutorialEN)　`👈 Hướng dẫn từng bước, người mới nên đọc`

@@ -79,6 +79,18 @@
 - Besorgen Sie sich Zugang zu einer zuverlässigen KI-Modellschnittstelle, zum Beispiel [ [DeepSeek](https://github.com/neavo/LinguaGacha/wiki/DeepSeek) ]
 - Starten Sie die Anwendung, ziehen Sie die `zu übersetzenden Dateien oder Ordner` in das `AGENT`-Eingabefeld und drücken Sie die Eingabetaste!
 
+## 🔌 ACP-Integration (Für andere Agents)
+- `LinguaGacha` kann über stdio (NDJSON JSON-RPC) als **ACP v1**-Agent-Server gestartet werden, sodass externe Agents und ACP-Clients Übersetzungsaufgaben direkt an den vollständigen Produkt-Agent mit allen Skills und der Desktop-Modellkonfiguration delegieren können:
+  - Windows: `cli.exe acp`
+  - macOS: `LinguaGacha --cli acp`
+  - Linux (Desktop / Headless-Server): `./LinguaGacha.AppImage --cli acp` / `./LinguaGacha.AppImage --ozone-platform=headless --cli acp`
+- Ein einsatzbereiter Agent-Skill liegt unter [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md) bereit und beschreibt Startparameter, ACP-Sitzungs- und Sprachoptionen, `resource_link`-Regeln, `session/request_permission` & `elicitation/create` sowie den Ausgabeordner (`<cwd>/linguagacha-output/<sessionId>/`)
+- Für Umgebungen ohne GUI (Server, Container oder reine Terminal-Agents) siehe die [Headless-Installations- und Konfigurationsanleitung](./skills/linguagacha-acp/references/setup.md) oder nutzen Sie das abhängigkeitsfreie Einrichtungs-Skript:
+  - Interaktiver Assistent: `node skills/linguagacha-acp/scripts/setup.mjs`
+  - Nicht-interaktive Einrichtung & Handshake-Prüfung: `node skills/linguagacha-acp/scripts/setup.mjs configure --provider deepseek --model deepseek-chat --api-key-env LG_API_KEY` und `node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImage`
+- Verwendung:
+  - Kopieren Sie `skills/linguagacha-acp/` in das Skills-Verzeichnis Ihres Agents (z. B. `~/.claude/skills/`, `~/.codex/skills/`, `.agents/skills/`) oder verweisen Sie direkt auf [skills/linguagacha-acp/SKILL.md](./skills/linguagacha-acp/SKILL.md)
+
 ## 📝 Anleitungen
 - **Einstieg**
   - [Grundlagen-Tutorial](https://github.com/neavo/LinguaGacha/wiki/BasicTutorial)　`👈 Schritt für Schritt erklärt, für Einsteiger empfohlen`
