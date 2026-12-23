@@ -15,7 +15,7 @@ LinguaGacha 让 GUI、CLI 与产品 Agent 共用一套后端业务能力与工�
 
 ## 🧩 进程隔离与资源边界
 
-GUI 将完整后端放入独立 `worker_thread`，使业务执行与 Electron 窗口生命周期分离；CLI 在当前进程内实例化共享后端，按单次任务释放。两者的 Backend 与 Agent 装配共用同一组合根，GUI 另行叠加 Gateway 与 SSE。
+GUI 将完整后端放入独立 `worker_thread`，使业务执行与 Electron 窗口生命周期分离；CLI 在当前进程内实例化共享后端，按单次任务或 ACP 连接释放。GUI、CLI 与入站 ACP 的 Backend 与 Agent 装配共用同一 `AgentRuntimeHost`，GUI 另行叠加 Gateway 与 SSE，ACP 另行叠加 stdio 协议适配。
 
 ```mermaid
 flowchart LR
@@ -27,7 +27,8 @@ flowchart LR
     Runtime --> Services("共享后端业务能力")
     CLI --> Services
     Runtime --> Agent("产品 Agent")
-    CLI -->|"agent 命令"| Agent
+    CLI -->|"agent / acp"| Agent
+    ACP("ACP Client") -->|"stdio JSON-RPC"| CLI
     Agent --> Services
     Agent --> Workspace("Node 工作区子进程")
     Services --> Workers("计算与翻译线程")

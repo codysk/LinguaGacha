@@ -65,6 +65,16 @@ describe("parse_cli_args", () => {
   });
 });
 
+describe("acp 命令", () => {
+  it("不接受业务参数并提供独立帮助", () => {
+    expect(parse_cli_args(["acp"])).toEqual({ kind: "command", command: { command: "acp" } });
+    expect(parse_cli_args(["acp", "--help"])).toEqual({ kind: "help", command: "acp" });
+    expect(() => parse_cli_args(["acp", "--input", "book"])).toThrowError(
+      expect.objectContaining({ exitCode: 2 }) as CLIUsageError,
+    );
+  });
+});
+
 describe("agent 命令", () => {
   const INPUT_ARGV = ["agent", "--input", "book", "--output-dir", "out"] as const;
 

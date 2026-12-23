@@ -12,8 +12,8 @@
 |领域|实现入口|
 |---|---|
 |启动、资源注入与关闭|[产品入口](../src/index.ts)、[后端组合根](../src/backend/bootstrap/)、[GUI 入口](../src/gui/gui-entry.ts)|
-|CLI 入口与任务|[参数解析](../src/cli/cli-parser.ts)、[状态输出](../src/cli/cli-status-reporter.ts)、[翻译任务执行](../src/cli/job/cli-job-runner.ts)、[Agent 任务执行](../src/cli/job/cli-agent-job-runner.ts)|
-|Backend 与 Agent 装配|[共享组合根](../src/backend/bootstrap/agent-backend-bootstrap.ts)、[GUI 组合根](../src/backend/bootstrap/gui-backend-bootstrap.ts)、[提问等待策略](../src/backend/agent/agent-question.ts)|
+|CLI 入口与任务|[参数解析](../src/cli/cli-parser.ts)、[状态输出](../src/cli/cli-status-reporter.ts)、[翻译任务执行](../src/cli/job/cli-job-runner.ts)、[Agent 任务执行](../src/cli/job/cli-agent-job-runner.ts)、[ACP Agent](../src/backend/acp-agent/)|
+|Backend 与 Agent 装配|[共享组合根](../src/backend/bootstrap/agent-runtime-host.ts)、[GUI 组合根](../src/backend/bootstrap/gui-backend-bootstrap.ts)、[提问等待策略](../src/backend/agent/agent-question.ts)|
 |API、SSE 与错误|[API](../src/backend/api/)、[共享协议](../src/shared/)、[错误定义](../src/shared/error/)|
 |工程、修订、缓存与互斥|[工程服务](../src/backend/project/)、[缓存](../src/backend/cache/)、[运行互斥](../src/backend/runtime-operation-gate.ts)|
 |数据库、迁移与平台 IO|[数据库](../src/backend/database/)、[迁移](../src/backend/migration/)、[平台 IO](../src/native/)|
@@ -31,7 +31,7 @@
 |启动开发应用|`npm run dev`|
 |构建发行包|`npm run build`|
 |准备资源（独立入口）|`node buildtools/resources/build.mjs [输出根目录] [--development]`|
-|CLI 帮助|Win `.\cli.exe translate --help` / macOS `LinguaGacha --cli translate --help` / Linux `./LinguaGacha.AppImage --cli translate --help`|
+|CLI 帮助|Win `./cli.exe translate --help` / macOS `LinguaGacha --cli translate --help` / Linux `./LinguaGacha.AppImage --cli translate --help`；ACP 将子命令改为 `acp`|
 
 无法从脚本配置直接看出的构建与环境约束：
 
@@ -39,7 +39,7 @@
 - **依赖安装**：根安装用 `npm ci` 且**保留 optional dependencies**（`tsrs` 依赖与构建宿主架构匹配的原生包，与 Electron 目标打包架构无关）。
 - **开发缓存与发行隔离**：`npm run dev` 产物在 `build/dev/resources/`，`npm run build` 始终重跑 `build/resources/` 不复用开发缓存；强制重准备可删 `build/dev/resources/.development-cache` 或整目录。自定义资源输出须放仓库外。
 - **类型检查器 `tsrs`**：声明契约测试与类型检查共用同一编译器；升级 `tsrs` 须对照同版 TypeScript 全量诊断并验证增量与构建；`tsrs` 暂不支持 Windows `--watch` 与本地编辑器 SDK，编辑器沿用既有 TS 服务。
-- **CLI `agent` 命令运行前提**：漫画绘字依赖 Chromium 离屏窗口，无桌面的 Linux 须以 `./LinguaGacha.AppImage --ozone-platform=headless --cli agent ...` 启动，缺参时命令会打印完整命令行并退出；该结论由上表的无头绘字测试守护，改动启动参数或 Electron 版本后须重跑。首次运行会下载工作区 Node 环境、Python 依赖与约 108 MB 推理模型，须联网；模型沿用桌面端配置，无 GUI 的机器需预先放置 `userdata/` 下的配置。
+- **CLI `agent` / `acp` 运行前提**：漫画绘字依赖 Chromium 离屏窗口，无桌面的 Linux 须分别以 `./LinguaGacha.AppImage --ozone-platform=headless --cli agent ...` 或 `./LinguaGacha.AppImage --ozone-platform=headless --cli acp` 启动，缺参时命令会打印完整命令行并退出；该结论由上表的无头绘字测试守护，改动启动参数或 Electron 版本后须重跑。首次运行会下载工作区 Node 环境、Python 依赖与约 108 MB 推理模型，须联网；模型沿用桌面端配置，无 GUI 的机器需预先放置 `userdata/` 下的配置。ACP 的 stdio 冒烟测试为 `npm test -- --project node src/backend/acp-agent/acp-agent-stdio.test.ts`；协议兼容使用固定版本 `acp-tck v0.6.0`，运行报告须记录 mandatory/capability 结果。真实 Agent、绘字和成果交付仍须在发行包与 Linux 无头环境验收。
 - **依赖升级要点**：
   - 升级 `uv` 时同步更新 [uv.mjs](../buildtools/builder/uv.mjs) 的六平台官方 SHA-256，发行验收核对 `bin/uv[.exe] --version` 与 `bundledTools.uv` 一致。
   - 升级公式依赖时除 `npm run check` 校验 `katex` 无嵌套异版外，须用含行内与块级公式样本验证前端与 PDF 渲染。

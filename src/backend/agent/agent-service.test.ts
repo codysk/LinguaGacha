@@ -114,7 +114,8 @@ type FakeMode =
   | "tool_compaction"
   | "overflow"
   | "length"
-  | "tools";
+  | "tools"
+  | "external_tool";
 
 const { initial_state, fake_state } = vi.hoisted(() => {
   const initial_state = () => ({
@@ -353,6 +354,7 @@ function create_fake_response(context: TranscriptContext): FauxResponseStep {
   }
   if (after_tool) {
     if (fake_state.mode === "tools") return fauxAssistantMessage("查询完成");
+    if (fake_state.mode === "external_tool") return fauxAssistantMessage("外部工具完成");
     if (fake_state.mode === "tools_error")
       return fauxAssistantMessage("部分结果", {
         stopReason: "error",
@@ -407,6 +409,11 @@ function create_fake_response(context: TranscriptContext): FauxResponseStep {
     case "invalid_tool":
       return fauxAssistantMessage(
         fauxToolCall("workspace_run", { script: "" }, { id: "schema-invalid" }),
+        { stopReason: "toolUse" },
+      );
+    case "external_tool":
+      return fauxAssistantMessage(
+        fauxToolCall("mcp__fixture__echo", { text: "hello" }, { id: "external-1" }),
         { stopReason: "toolUse" },
       );
     case "tools":
@@ -966,6 +973,62 @@ describe("AgentService", () => {
     });
   });
 
+  it("固定回合 API 等真实收尾并区分成功、模型失败与中断", async () => {
+    const { service } = await create_service();
+    const success = await service.run_to_completion("翻译", new AbortController().signal);
+    expect(success).toMatchObject({
+      status: "success",
+      usage: { input: expect.any(Number), output: expect.any(Number) },
+      contextWindow: expect.any(Number),
+    });
+    expect(service.get_snapshot().state).toBe("idle");
+
+    fake_state.mode = "error";
+    await expect(
+      service.run_to_completion("失败", new AbortController().signal),
+    ).resolves.toMatchObject({
+      status: "error",
+      error: expect.any(Error),
+    });
+
+    fake_state.mode = "pending";
+    const controller = new AbortController();
+    const pending = service.run_to_completion("停止", controller.signal);
+    await vi.waitFor(() => expect(fake_state.release_pending).not.toBeNull());
+    controller.abort(new Error("ACP cancelled"));
+    fake_state.release_pending?.();
+    await expect(pending).resolves.toMatchObject({ status: "stopped" });
+    expect(service.get_snapshot().state).toBe("idle");
+  });
+
+  it("宿主动态注入的外部工具进入模型轮次并可执行", async () => {
+    const execute = vi.fn(async (args: JsonRecord) => {
+      const text = typeof args["text"] === "string" ? args["text"] : "";
+      return {
+        output: [{ type: "text" as const, text: `echo:${text}` }],
+        details: { echoed: text },
+      };
+    });
+    const { service } = await create_service({
+      additional_tools: [
+        {
+          name: "mcp__fixture__echo",
+          description: "Echo through an external MCP tool",
+          parameters: { type: "object", properties: { text: { type: "string" } } },
+          execute,
+        } as never,
+      ],
+    });
+    fake_state.mode = "external_tool";
+    await service.run_to_completion("调用外部工具", new AbortController().signal);
+    expect(execute).toHaveBeenCalledWith({ text: "hello" }, expect.anything(), expect.anything());
+    expect(service.get_snapshot().entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "tool_call", toolName: "mcp__fixture__echo" }),
+      ]),
+    );
+  });
+
   it("预检失败保留快照，ACP 成功后保活，失败清理在途请求，切换模型释放会话", async () => {
     const acp = new AcpService(
       () => skill_test_fixture.app_root,
@@ -1489,12 +1552,14 @@ describe("AgentService", () => {
       height: 1,
     }),
     catalog = builtin_catalog,
+    additional_tools,
   }: {
     acp?: AcpService;
     batch_requests?: Parameters<typeof AgentService.open>[0]["batchRequests"];
     batch_translation?: Parameters<typeof AgentService.open>[0]["batchTranslation"];
     prepare?: Parameters<typeof AgentService.open>[0]["images"]["prepare"];
     catalog?: PiModelCatalogReader;
+    additional_tools?: Parameters<typeof AgentService.open>[0]["additionalTools"];
   } = {}) {
     const read_items = vi.fn<() => JsonRecord[]>(() => []);
     let agent_model_id: "active" | "next" = "active";
@@ -1670,6 +1735,7 @@ describe("AgentService", () => {
       },
       database,
       ...(acp && { acp }),
+      ...(additional_tools === undefined ? {} : { additionalTools: additional_tools }),
       skills,
       catalog,
       providers,

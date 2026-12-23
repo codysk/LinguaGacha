@@ -22,7 +22,7 @@ import type { ModelConfig } from "../../domain/model";
 import type { BatchTranslationSelection } from "../../domain/batch-translation";
 import type { ModelProviderCatalogReader } from "../llm/model-capability";
 import { create_agent_batch_item_translation_tool } from "./tools/batch-item-translation";
-import type { Storage } from "@earendil-works/pi-durable";
+import type { Storage, ToolRegistration } from "@earendil-works/pi-durable";
 import { type AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { isDeepStrictEqual } from "node:util";
@@ -54,6 +54,7 @@ import {
   type AgentChatModelBinding,
   type AgentChatSnapshot,
   type AgentSkillSnapshot,
+  type AgentUsageSnapshot,
 } from "../../shared/agent";
 import * as AppErrors from "../../shared/error";
 import { format_i18n_message } from "../../shared/i18n";
@@ -122,7 +123,12 @@ type AgentServiceOptions = {
   images: Pick<AgentImageService, "prepare" | "prepare_jpeg">;
   logManager: Pick<LogWriter, "scope">;
   publish: (topic: string, payload: Readonly<Record<string, JsonSnapshot>>) => void; // SSE 同步序列化，只读消费该值。
-  questionWait?: AgentQuestionWaitOptions; // 有提问卡片的 GUI 不传；无人值守入口注入超时默认
+  questionWait?: AgentQuestionWaitOptions; // 有提问卡片的 GUI 不传；无人值守入口注入回答或超时策略
+  authorizeWorkspaceRun?: (
+    request: Readonly<{ script: string; timeoutMs: number; toolCallId: string }>,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  additionalTools?: readonly ToolRegistration[];
 };
 
 type AgentChatFields = Pick<
@@ -149,11 +155,19 @@ type QueuedInterrupt = {
 
 type AgentWork = () => Promise<void>;
 
+export type AgentRunSummary = Readonly<{
+  status: AgentLogStatus;
+  usage: AgentUsageSnapshot;
+  contextWindow: number | null;
+  error?: unknown;
+}>;
+
 /** 调度循环持有租约，轮次各自持有取消信号。 */
 type AgentRun = {
   execution: AgentExecution;
   settlement: Promise<void> | null;
   interrupt: QueuedInterrupt | null;
+  outcome?: Pick<AgentRunSummary, "status" | "error">; // 跟随本次运行，释放租约后仍可读取。
 };
 
 /** 启动时加载的基础提示词与默认人格。 */
@@ -491,29 +505,18 @@ export class AgentService {
     try {
       if (saved === null) {
         await directories.claim(id, projectPath, false);
-        // 新对话将登记与建表合并到同一数据库批次，省去首条发送额外开关库。
-        const initialized = await this.store.read_batch(async () => {
-          const created = await this.store.create(id);
-          const storage = await this.store.open_storage();
-          return { record: created, storage };
-        });
-        record = initialized.record;
-        created_storage = initialized.storage;
-        this.record = record;
+        ({ record, storage: created_storage } = await this.store.create(id));
         this.pending_chat_id = null;
       } else {
         record = id === saved.id ? saved : await this.store.replace_id(saved, id);
-        this.record = record;
       }
+      this.record = record;
     } catch (error) {
       protectedChatIds.delete(id);
       if (id !== saved?.id) await directories.remove(id);
       throw error;
     }
-    await this.activate_record(record, {
-      storage: created_storage,
-      isNew: saved === null,
-    });
+    await this.activate_record(record, created_storage);
     // 历史工作区可能含数千个中间文件，后台串行回收以免阻塞发送与打开关键路径。
     directories.schedule_prune(protectedChatIds);
   }
@@ -521,12 +524,12 @@ export class AgentService {
   /** 上传登记和 SDK 历史分别绑定工作区身份与文档键。 */
   private async activate_record(
     { id, data }: AgentChatRecord,
-    options?: { storage?: Storage | undefined; isNew?: boolean },
+    created_storage?: Storage,
   ): Promise<void> {
     await this.workspace.activate_chat(id, data.uploads, (file) =>
       this.store.save_upload(id, file),
     );
-    this.chat = await this.create_chat(data.documentKey ?? id, options);
+    this.chat = await this.create_chat(data.documentKey ?? id, created_storage);
     this.publish_snapshot(true);
   }
 
@@ -981,6 +984,28 @@ export class AgentService {
       this.cancel_execution(chat, execution, "user");
     });
   }
+  /** 单次宿主任务固定本次运行的结算句柄，避免快速结束后从界面时间线猜测结果。 */
+  public async run_to_completion(text: string, signal: AbortSignal): Promise<AgentRunSummary> {
+    const message = this.read_message({ text });
+    const chat = await this.command_chat(this.chat_id);
+    signal.throwIfAborted(); // 会话首次激活期间也可能收到退出信号。
+    const run = this.begin_run();
+    const stop = () => this.cancel_execution(chat, run.execution, "shutdown");
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      await this.accept(run, () => this.prepare_run(chat, run, message));
+      await run.settlement;
+      if (run.outcome === undefined) throw new AppErrors.AppError("runtime.internal_invariant");
+      return {
+        ...run.outcome,
+        usage: { ...chat.usage },
+        contextWindow: chat.model?.contextWindow ?? null,
+      };
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  }
+
   /** 关闭会话后按未命名工程的去向处理工作区。 */
   public async dispose(discard_workspace = false): Promise<void> {
     if (this.disposed) return;
@@ -1033,8 +1058,12 @@ export class AgentService {
         execution.acceptance = null;
         return work === undefined ? this.finish_run(chat, run, []) : this.run_work(chat, run, work);
       },
-      () => {
+      (error: unknown) => {
         execution.acceptance = null;
+        run.outcome = {
+          status: is_agent_cancellation(error, execution.controller.signal) ? "stopped" : "error",
+          error,
+        };
         return this.finish_run(chat, run, [], true);
       },
     );
@@ -1181,6 +1210,7 @@ export class AgentService {
         status = is_agent_cancellation(error, execution.controller.signal) ? "stopped" : "error";
         if (status === "error") failure = error;
       }
+      run.outcome = { status, error: failure };
       chat.log.finish_run(status, {
         ...(status === "stopped" && execution.stop_reason !== null
           ? { stop_reason: execution.stop_reason }
@@ -1309,18 +1339,15 @@ export class AgentService {
     return chat.state.model !== null || Object.keys(chat.state.rounds).length > 0;
   }
   /** 会话创建时绑定宿主能力，动态提示在真实请求准备完成后读取。 */
-  private async create_chat(
-    documentKey: string,
-    options?: { storage?: Storage | undefined; isNew?: boolean },
-  ): Promise<AgentChat> {
+  private async create_chat(documentKey: string, created_storage?: Storage): Promise<AgentChat> {
     const resources = this.resources;
     const models = createModels();
     const chat_id = this.chat_id; // 工具和运行日志固定使用创建时的对话身份。
     const log = new AgentRuntimeLog(this.log_manager.scope({ chat_id }), chat_id);
     const chat = await AgentChat.open({
       documentKey,
-      storage: options?.storage ?? (await this.store.open_storage()),
-      ...(options?.isNew ? { isNew: true } : {}),
+      storage: created_storage ?? (await this.store.open_storage()),
+      isNew: created_storage !== undefined,
       readBatch: (read) => this.store.read_batch(read),
       cwd: this.workspace.root_path,
       models,
@@ -1441,6 +1468,19 @@ export class AgentService {
       }),
       create_agent_ask_user_tool(this.questions),
       create_agent_workspace_run_tool({
+        ...(this.options.authorizeWorkspaceRun === undefined
+          ? {}
+          : {
+              authorize: async ({ script, timeoutMs, callId }, signal) => {
+                const toolCallId = this.require_chat().view.tool_entry_id(callId);
+                if (toolCallId === undefined)
+                  throw new AppErrors.AppError("runtime.internal_invariant");
+                return await this.options.authorizeWorkspaceRun!(
+                  { script, timeoutMs, toolCallId },
+                  signal,
+                );
+              },
+            }),
         run: async ({ script, timeoutMs, callId }, signal) => {
           const execution = this.require_execution();
           const entry_id = this.require_chat().view.tool_entry_id(callId)!; // 工具入口已等待投影完成
@@ -1488,6 +1528,7 @@ export class AgentService {
       }),
       create_agent_workspace_apply_tool(this.workspace),
       create_agent_read_skill_tool(() => this.skills.get_current()),
+      ...(this.options.additionalTools ?? []),
     ];
   }
   /** 每个可见增量参与速度统计，公开速度按时间窗口合并。 */

@@ -1,5 +1,9 @@
 import { is_json_record, type JsonRecord } from "../../domain/json";
-import type { AgentPendingQuestion, AgentQuestion } from "../../shared/agent";
+import type {
+  AgentPendingQuestion,
+  AgentQuestion,
+  AgentQuestionResponse,
+} from "../../shared/agent";
 import * as AppErrors from "../../shared/error";
 
 /** `ask_user` 的结果只返回原工具轮次，不追加用户消息。 */
@@ -15,6 +19,7 @@ type PendingQuestion = {
   resolve: (result: AgentQuestionResult) => void;
   reject: (error: unknown) => void;
   unsubscribe: () => void;
+  answerAbort: AbortController;
   timeout: ReturnType<typeof setTimeout> | null; // 仅宿主注入超时时存在，随问题清除
 };
 
@@ -22,6 +27,10 @@ type PendingQuestion = {
 export type AgentQuestionWaitOptions = Readonly<{
   timeoutMs?: number;
   onAsked?: (question: AgentPendingQuestion) => void; // 配置超时的宿主没有提问卡片，提问时通知它留痕
+  answer?: (
+    question: AgentPendingQuestion,
+    signal?: AbortSignal,
+  ) => Promise<AgentQuestionResponse | null>; // null 表示宿主无法回答，继续等待已有入口或超时
 }>;
 
 /** 每个会话只允许一个工具等待回答，取消运行和用户取消回答有不同的结果。 */
@@ -54,21 +63,41 @@ export class AgentQuestionCoordinator {
     if (this.pending !== null) throw new AppErrors.AppError("runtime.busy");
     const { promise, resolve, reject } = Promise.withResolvers<AgentQuestionResult>();
     const on_abort = () => this.reset(signal?.reason);
+    const answer_abort = new AbortController();
+    const answer_signal = signal
+      ? AbortSignal.any([signal, answer_abort.signal])
+      : answer_abort.signal;
     this.pending = {
       snapshot: { id: tool_call_id, question },
       resolve,
       reject,
       unsubscribe: () => signal?.removeEventListener("abort", on_abort),
+      answerAbort: answer_abort,
       timeout: null,
     };
     signal?.addEventListener("abort", on_abort);
-    const { timeoutMs, onAsked } = this.wait;
+    const { timeoutMs, onAsked, answer } = this.wait;
     if (timeoutMs !== undefined) {
       // 到期与用户回答走同一结算入口，问题身份不再匹配时不重复结算。
       this.pending.timeout = setTimeout(() => this.expire(tool_call_id), timeoutMs);
-      if (onAsked !== undefined) onAsked(this.pending.snapshot);
     }
+    if (onAsked !== undefined) onAsked(this.pending.snapshot);
     this.on_change();
+    if (answer !== undefined) {
+      const snapshot = this.read_pending()!;
+      void answer(snapshot, answer_signal)
+        .then((response) => {
+          if (response === null || this.pending?.snapshot.id !== tool_call_id) return;
+          this.resolve_question({ id: tool_call_id, response });
+        })
+        .catch((error: unknown) => {
+          // 宿主回答抛错或返回非法选项时统一清理待回答态，避免未处理拒绝并卡住超时。
+          const pending = this.pending;
+          if (pending === null || pending.snapshot.id !== tool_call_id) return;
+          this.clear(pending);
+          setImmediate(() => pending.reject(error));
+        });
+    }
     return promise;
   }
 
@@ -100,6 +129,7 @@ export class AgentQuestionCoordinator {
   /** 先解除订阅，旧工具的中止信号不能取消下一个问题。 */
   private clear(pending: PendingQuestion): void {
     pending.unsubscribe();
+    pending.answerAbort.abort(new AppErrors.AppError("runtime.cancelled"));
     if (pending.timeout !== null) clearTimeout(pending.timeout);
     this.pending = null;
     this.on_change();

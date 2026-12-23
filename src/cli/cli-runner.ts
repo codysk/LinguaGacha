@@ -2,6 +2,8 @@ import { resolve_system_app_language } from "../domain/app-language";
 import { resolve_app_resources } from "../native/app-resources";
 import { create_agent_image_host } from "../native/agent-image-host";
 import { create_image_text_host } from "../native/image-text-host";
+import { create_pdf_host } from "../native/pdf-host";
+import { AcpAgentRuntimeHost } from "../backend/bootstrap/acp-agent-runtime-host";
 import { app, session } from "electron";
 import { configure_app_proxy } from "../native/app-proxy";
 import { AGENT_QUESTION_TIMEOUT_MS } from "../shared/agent";
@@ -13,16 +15,57 @@ import type { CLIAgentCommandOptions, CLICommandOptions } from "./cli-parser";
 import type { BackendWorkerExecution } from "../backend/worker/worker-execution";
 import { CLIJsonStatusReporter } from "./cli-status-reporter";
 import { write_stdout } from "./cli-output";
-import {
-  AgentBackendBootstrap,
-  collect_failure,
-} from "../backend/bootstrap/agent-backend-bootstrap";
+import { AgentRuntimeHost, collect_failure } from "../backend/bootstrap/agent-runtime-host";
 import {
   create_agent_progress_reporter,
   report_agent_question,
   run_cli_agent_job,
   type CLIAgentJobProject,
 } from "./job/cli-agent-job-runner";
+
+export async function run_cli_acp_command(
+  app_root: string,
+  worker_execution: BackendWorkerExecution,
+): Promise<number> {
+  await app.whenReady();
+  await configure_app_proxy();
+  const app_resources = resolve_app_resources({
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    projectRoot: app_root,
+  });
+  const proxy_resolver = {
+    resolveProxy: (url: string) => session.defaultSession.resolveProxy(url),
+  };
+  const image_text_host = create_image_text_host(app_resources);
+  const agent_image_host = create_agent_image_host();
+  const pdf_host = create_pdf_host(app_resources);
+  const failures: unknown[] = [];
+  try {
+    await new AcpAgentRuntimeHost({
+      defaultAppLanguage: resolve_system_app_language(app.getPreferredSystemLanguages()),
+      appRoot: app_root,
+      resources: app_resources,
+      proxyResolver: proxy_resolver,
+      workerExecution: worker_execution,
+      hosts: {
+        imageHost: agent_image_host,
+        imageTextHost: image_text_host,
+        pdfHost: pdf_host,
+      },
+    }).run();
+  } catch (error) {
+    failures.push(error);
+  }
+  await collect_failure(failures, async () => pdf_host.dispose());
+  await collect_failure(failures, async () => image_text_host.dispose());
+  await collect_failure(failures, async () => agent_image_host.dispose());
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(failures, "ACP Agent execution or cleanup failed.");
+  }
+  return 0;
+}
 
 /**
  * 组装不含 Agent、SSE 与 Gateway 的 CLI Backend，并沿入口契约下传 worker_execution。
@@ -116,7 +159,7 @@ export async function run_cli_agent_command(
   const publish_event = create_agent_progress_reporter(status_reporter, () =>
     active_agent === null ? null : active_agent.get_snapshot(),
   );
-  const bootstrap = new AgentBackendBootstrap({
+  const bootstrap = new AgentRuntimeHost({
     defaultAppLanguage: resolve_system_app_language(app.getPreferredSystemLanguages()),
     appRoot: app_root,
     resources: app_resources,

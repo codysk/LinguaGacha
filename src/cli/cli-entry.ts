@@ -3,12 +3,8 @@ import { default_native_fs as fs } from "../native/native-fs";
 import path from "node:path";
 
 import { build_cli_help, build_headless_hint, write_stderr, write_stdout } from "./cli-output";
-import {
-  CLIUsageError,
-  parse_cli_args,
-  type CLIAgentCommandOptions,
-} from "./cli-parser";
-import { run_cli_agent_command, run_cli_command } from "./cli-runner";
+import { CLIUsageError, parse_cli_args, type CLIAgentCommandOptions } from "./cli-parser";
+import { run_cli_acp_command, run_cli_agent_command, run_cli_command } from "./cli-runner";
 import type { BackendWorkerExecution } from "../backend/worker/worker-execution";
 
 /** 入口读取的宿主事实；生产沿用进程默认值，测试注入以覆盖平台与显示会话。 */
@@ -42,13 +38,15 @@ export async function run_cli_entry(
       return 0;
     }
     const { command } = parse_result;
-    if (command.command === "agent") {
+    if (command.command === "agent" || command.command === "acp") {
       // 绘字依赖 Chromium 离屏窗口；Ozone 平台在进程启动时选定，缺失时只能由调用方重新发起。
       if (needs_headless_switch(host.platform, host.env, host.process_argv)) {
         write_stderr(build_headless_hint(host.platform, argv));
         return 1;
       }
-      return await run_agent_command(app_root, command, worker_execution);
+      return command.command === "acp"
+        ? await run_cli_acp_command(app_root, worker_execution)
+        : await run_agent_command(app_root, command, worker_execution);
     }
     await run_cli_command(app_root, command, worker_execution);
     return 0;

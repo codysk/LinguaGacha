@@ -8,6 +8,10 @@ const mocks = vi.hoisted(() => ({
   dispose_resources: vi.fn(),
   dispose_services: vi.fn(),
   run_cli_job: vi.fn(),
+  run_acp_host: vi.fn(),
+  dispose_pdf: vi.fn(),
+  dispose_text: vi.fn(),
+  dispose_image: vi.fn(),
 }));
 
 const backend_services = { dispose: mocks.dispose_services };
@@ -46,9 +50,35 @@ vi.mock("../backend/bootstrap/backend-services", () => ({
 }));
 vi.mock("./job/cli-job-runner", () => ({ run_cli_job: mocks.run_cli_job }));
 vi.mock("../native/app-proxy", () => ({ configure_app_proxy: mocks.configure_proxy }));
+vi.mock("../native/app-resources", () => ({
+  resolve_app_resources: () => ({
+    builtinRoot: "builtin",
+    fontsDirectory: "fonts",
+    binDirectory: "bin",
+    backendParsersDirectory: "parsers",
+    agentNpmCliDirectory: "npm-cli",
+    agentRuntimeDirectory: "runtime",
+  }),
+}));
+vi.mock("../native/agent-image-host", () => ({
+  create_agent_image_host: () => Object.assign(vi.fn(), { dispose: mocks.dispose_image }),
+}));
+vi.mock("../native/image-text-host", () => ({
+  create_image_text_host: () => Object.assign(vi.fn(), { dispose: mocks.dispose_text }),
+}));
+vi.mock("../native/pdf-host", () => ({
+  create_pdf_host: () => Object.assign(vi.fn(), { dispose: mocks.dispose_pdf }),
+}));
+vi.mock("../backend/bootstrap/acp-agent-runtime-host", () => ({
+  AcpAgentRuntimeHost: class {
+    async run() {
+      await mocks.run_acp_host();
+    }
+  },
+}));
 vi.mock("./cli-output", () => ({ write_stdout: vi.fn() }));
 
-import { run_cli_command } from "./cli-runner";
+import { run_cli_acp_command, run_cli_command } from "./cli-runner";
 
 const CMD: CLICommandOptions = {
   command: "translate",
@@ -76,6 +106,44 @@ beforeEach(() => {
     .mockReset()
     .mockImplementation(async () => mocks.events.push("dispose-resources"));
   mocks.run_cli_job.mockReset().mockImplementation(async () => mocks.events.push("job"));
+  mocks.run_acp_host.mockReset().mockImplementation(async () => mocks.events.push("acp"));
+  mocks.dispose_pdf.mockReset().mockImplementation(async () => mocks.events.push("dispose-pdf"));
+  mocks.dispose_text.mockReset().mockImplementation(async () => mocks.events.push("dispose-text"));
+  mocks.dispose_image
+    .mockReset()
+    .mockImplementation(async () => mocks.events.push("dispose-image"));
+});
+
+describe("run_cli_acp_command", () => {
+  it("先启动 Electron 与代理，协议结束后逆序释放原生宿主", async () => {
+    await expect(run_cli_acp_command("E:/App", { kind: "in_process" })).resolves.toBe(0);
+    expect(mocks.events).toEqual([
+      "ready",
+      "proxy",
+      "acp",
+      "dispose-pdf",
+      "dispose-text",
+      "dispose-image",
+    ]);
+  });
+
+  it("协议和三个原生宿主清理失败时保留全部原因", async () => {
+    const errors = [
+      new Error("acp failed"),
+      new Error("pdf failed"),
+      new Error("text failed"),
+      new Error("image failed"),
+    ];
+    mocks.run_acp_host.mockRejectedValueOnce(errors[0]);
+    mocks.dispose_pdf.mockRejectedValueOnce(errors[1]);
+    mocks.dispose_text.mockRejectedValueOnce(errors[2]);
+    mocks.dispose_image.mockRejectedValueOnce(errors[3]);
+    const error = await run_cli_acp_command("E:/App", { kind: "in_process" }).catch(
+      (cause: unknown) => cause,
+    );
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual(errors);
+  });
 });
 
 describe("run_cli_command", () => {

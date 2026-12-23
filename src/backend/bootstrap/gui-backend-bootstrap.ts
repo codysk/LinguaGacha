@@ -9,10 +9,10 @@ import { write_bootstrap_error } from "./bootstrap-log";
 import { ApiGatewayServer } from "../api/api-gateway-server";
 import { ApiStreamHub } from "../api/api-stream-hub";
 import {
-  AgentBackendBootstrap,
-  type AgentBackendHostPorts,
+  AgentRuntimeHost,
+  type AgentRuntimeHostPorts,
   collect_failure,
-} from "./agent-backend-bootstrap";
+} from "./agent-runtime-host";
 import type { BackendServices } from "./backend-services";
 import type { BackendResources } from "./backend-resources";
 import type { AppLanguage } from "../../domain/app-language";
@@ -20,7 +20,7 @@ import type { AppResources } from "../../native/app-resources";
 
 type GuiBackendBootstrapState = "idle" | "starting" | "ready" | "stopping" | "stopped" | "failed";
 
-export interface GuiBackendBootstrapOptions extends AgentBackendHostPorts {
+export interface GuiBackendBootstrapOptions extends AgentRuntimeHostPorts {
   defaultAppLanguage: AppLanguage; // 宿主解析的首次设置默认语言。
   appRoot: string; // 安装根与便携数据位置
   resources: AppResources; // 当前版本完整只读资源快照
@@ -38,7 +38,7 @@ export interface GuiBackendBootstrapStartResult {
 /** GUI Backend 的完整组合根。Agent、SSE 与 Gateway 在该入口恒定存在。 */
 export class GuiBackendBootstrap {
   private state: GuiBackendBootstrapState = "idle";
-  private agent: AgentBackendBootstrap | null = null;
+  private agent: AgentRuntimeHost | null = null;
   private resources: BackendResources | null = null; // 共享资源就绪后保存，释放期间供 Gateway 与日志出口使用
   private event_stream: ApiStreamHub | null = null;
   private gateway: ApiGatewayServer | null = null;
@@ -87,7 +87,7 @@ export class GuiBackendBootstrap {
     this.state = "starting";
     const event_stream = new ApiStreamHub();
     this.event_stream = event_stream;
-    const agent = new AgentBackendBootstrap({
+    const agent = new AgentRuntimeHost({
       defaultAppLanguage: this.options.defaultAppLanguage,
       appRoot: this.options.appRoot,
       resources: this.options.resources,
