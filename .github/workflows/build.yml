@@ -21,6 +21,15 @@ on:
         required: false
         type: boolean
         default: true
+      platforms:
+        description: "构建平台集合"
+        required: false
+        type: choice
+        default: "all"
+        options:
+          - all
+          - win-linux
+          - macos
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -70,6 +79,7 @@ jobs:
   # Windows 单包构建耗时长且队列稳定，保留双机并行以缩短整轮发布时间
   build-windows:
     needs: prepare
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'win-linux' }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +133,7 @@ jobs:
   # 单台 macos-latest 顺序产出双架构 DMG，减少 macOS runner 排队与启动卡顿风险，并复用前置静态资源构建
   build-macos:
     needs: prepare
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
     runs-on: macos-latest
     permissions:
       contents: write
@@ -182,6 +193,7 @@ jobs:
   # 单台 ubuntu-latest 顺序产出双架构 AppImage，复用前置静态资源构建
   build-linux:
     needs: prepare
+    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'win-linux' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -247,6 +259,15 @@ jobs:
 
   create-release:
     needs: [prepare, build-windows, build-macos, build-linux]
+    if: >-
+      ${{
+        always() &&
+        needs.prepare.result == 'success' &&
+        (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success') &&
+        needs.build-windows.result != 'failure' && needs.build-windows.result != 'cancelled' &&
+        needs.build-linux.result != 'failure' && needs.build-linux.result != 'cancelled' &&
+        needs.build-macos.result != 'failure' && needs.build-macos.result != 'cancelled'
+      }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -271,9 +292,4 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: true
           files: |
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_Windows_x64/LinguaGacha_v${{ needs.prepare.outputs.version }}_Windows_x64.zip
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_Windows_arm64/LinguaGacha_v${{ needs.prepare.outputs.version }}_Windows_arm64.zip
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_macOS_x64/LinguaGacha_v${{ needs.prepare.outputs.version }}_macOS_x64.dmg
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_macOS_arm64/LinguaGacha_v${{ needs.prepare.outputs.version }}_macOS_arm64.dmg
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_Linux_x64/LinguaGacha_v${{ needs.prepare.outputs.version }}_Linux_x64.AppImage
-            ./artifacts/${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.version }}_Linux_arm64/LinguaGacha_v${{ needs.prepare.outputs.version }}_Linux_arm64.AppImage
+            ./artifacts/*/*
