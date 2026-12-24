@@ -21,8 +21,9 @@ const EMPTY_SNAPSHOT: Omit<AgentChatSnapshot, "chatId" | "revision"> = {
   context: { tokens: null, compactable: false },
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   tokenSpeed: null,
-  runOutput: null,
+  runOutput: {},
   completedRound: null,
+  subagents: [],
 };
 
 function snapshot(
@@ -230,7 +231,7 @@ describe("AcpAgentEventMapper tool projection", () => {
         { type: "entry_upsert", entry: running },
         {
           type: "run_output",
-          runOutput: { entryId: running.id, stdout: "one\ntwo\n", stderr: "", line: "two" },
+          runOutput: { [running.id]: { stdout: "one\ntwo\n", stderr: "", line: "two" } },
         },
       ),
       unused_snapshot_reader,
@@ -240,7 +241,7 @@ describe("AcpAgentEventMapper tool projection", () => {
       update(
         2,
         { type: "entry_upsert", entry: succeeded },
-        { type: "run_output", runOutput: null },
+        { type: "run_output", runOutput: {} },
       ),
       unused_snapshot_reader,
     );

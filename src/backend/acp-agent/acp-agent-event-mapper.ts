@@ -410,36 +410,43 @@ export class AcpAgentEventMapper {
   ): Promise<void> {
     if (isDeepStrictEqual(previous, next)) return;
     const next_by_id = new Map(next_entries.map((entry) => [entry.id, entry]));
-    if (previous !== null && previous.entryId !== next?.entryId) {
-      const current = next_by_id.get(previous.entryId);
+    for (const entry_id of Object.keys(previous)) {
+      if (Object.hasOwn(next, entry_id)) continue;
+      const current = next_by_id.get(entry_id);
       if (
-        this.announced_tools.has(previous.entryId) &&
+        this.announced_tools.has(entry_id) &&
         (current?.kind !== "tool_call" || current.status === "running")
       ) {
         await this.send({
           sessionUpdate: "tool_call_update",
-          toolCallId: previous.entryId,
+          toolCallId: entry_id,
           content: [],
           rawOutput: null,
         });
       }
     }
-    if (next === null) return;
-    const entry = next_by_id.get(next.entryId);
-    if (entry?.kind !== "tool_call") {
-      throw new AcpAgentEventProjectionError(
-        `Agent runOutput references unknown tool entry '${next.entryId}'.`,
-      );
+    for (const [entry_id, output] of Object.entries(next)) {
+      if (isDeepStrictEqual(previous[entry_id], output)) continue;
+      const entry = next_by_id.get(entry_id);
+      // 子代理并发脚本的输出不归属主会话条目，此处忽略避免误报未知条目。
+      if (entry === undefined) continue;
+      if (entry.kind !== "tool_call") {
+        throw new AcpAgentEventProjectionError(
+          `Agent runOutput references non-tool entry '${entry_id}'.`,
+        );
+      }
+      if (!this.announced_tools.has(entry.id)) await this.announce_tool(entry);
+      if (entry.status !== "running") continue;
+      await this.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: entry_id,
+        content:
+          output.line === ""
+            ? []
+            : [{ type: "content", content: { type: "text", text: output.line } }],
+        rawOutput: { stdout: output.stdout, stderr: output.stderr },
+      });
     }
-    if (!this.announced_tools.has(entry.id)) await this.announce_tool(entry);
-    if (entry.status !== "running") return;
-    await this.send({
-      sessionUpdate: "tool_call_update",
-      toolCallId: next.entryId,
-      content:
-        next.line === "" ? [] : [{ type: "content", content: { type: "text", text: next.line } }],
-      rawOutput: { stdout: next.stdout, stderr: next.stderr },
-    });
   }
 
   private async project_compaction(

@@ -393,12 +393,17 @@ it.each(["user", "builtin"])(
     import { readFile, writeFile } from 'node:fs/promises';
     import { title } from './helper.mjs';
     import { queryItemContexts } from '@lg/project';
+    import { remove, rename } from '@lg/utils/fs';
     import { compileLiteralPatterns } from '@lg/utils/literal-matcher';
+    import { JsonTool } from '@lg/utils/json';
     export async function inspect() {
-      await writeFile('work/items.jsonl', JSON.stringify({item_id:1,file_path:'a',src:'Straße'}));
+      await writeFile('work/items.tmp', JSON.stringify({item_id:1,file_path:'a',src:'Straße'}));
+      await rename('work/items.tmp', 'work/items.jsonl', { overwrite: false });
       const contexts = await queryItemContexts([JSON.parse(await readFile('work/items.jsonl', 'utf8'))], [1]);
       const matcher = compileLiteralPatterns([{key:'street',text:'STRASSE',case_sensitive:false}]);
-      if (contexts.items.length !== 1 || !matcher.matches(contexts.items[0].src)) throw new Error('Item contexts or text import failed');
+      const repaired = await JsonTool.repairParse('{"id":1,"src":"a","dst":"b"');
+      await remove('work/items.jsonl');
+      if (contexts.items.length !== 1 || !matcher.matches(contexts.items[0].src) || repaired?.dst !== 'b') throw new Error('Item contexts, text, or json import failed');
       const bytes = await printPdf("<p>" + title + "</p>");
       await writeFile('work/fixture.pdf', bytes);
       return {type:'heading',path:'work/fixture.pdf'};
@@ -424,6 +429,9 @@ it.each(["user", "builtin"])(
       if (error instanceof AgentWorkspaceRunError)
         throw new Error(JSON.stringify(error.execution), { cause: error });
       throw error;
+    });
+    await expect(readFile(path.join(workspace, "work/items.jsonl"))).rejects.toMatchObject({
+      code: "ENOENT",
     });
     await expect(readFile(path.join(workspace, "work/printed.pdf"))).rejects.toMatchObject({
       code: "ENOENT",
@@ -964,6 +972,30 @@ it("真实 uv 安装本地 wheel，搬移后恢复并取消后代", async () => 
   }
 }, 300_000);
 
+it("子代理可从专属目录输出图片，不能写回、汇报主会话进度或请求生成文件", async () => {
+  const workDirectory = path.join(workspace, "work", "subagents", "example");
+  const emitImage = vi.fn(async () => undefined);
+  await run(
+    `
+    import assert from "node:assert/strict";
+    import path from "node:path";
+    import { generateFiles } from "@lg/project";
+    assert(!("writeChanges" in ws));
+    assert(!("setDoing" in ws));
+    assert.equal(typeof ws.readDataset, "function");
+    await ws.emitImage(path.join(ws.workDirectory, "preview.png"));
+    await assert.rejects(generateFiles(), /unavailable/);
+    `,
+    undefined,
+    undefined,
+    { workDirectory, emitImage },
+  );
+  expect(emitImage).toHaveBeenCalledWith(
+    path.join(workDirectory, "preview.png"),
+    expect.any(AbortSignal),
+  );
+});
+
 /** 使用真实准备和 IPC 启动链，每次执行拥有独立脚本与日志。 */
 async function run(
   script: string,
@@ -980,6 +1012,7 @@ async function run(
     | "doing"
     | "packageSource"
     | "search"
+    | "workDirectory"
   > = {},
   directory = runtime,
 ) {

@@ -1,7 +1,8 @@
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, copyFileSync, renameSync, existsSync, writeFileSync, rmSync } from "node:fs";
-import { cp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { remove, rename } from "@lg/utils/fs";
 import {
   AGENT_IMAGE_MAX_EDGE,
   IMAGE_STATE_MEMBER,
@@ -12,7 +13,20 @@ import {
   read_image_book,
   select_image_regions,
 } from "@lg/image";
-import { pixels } from "./inference.mjs";
+import { pixels, run_with_webgpu_fallback } from "./inference.mjs";
+
+/** 回填与 QA 都按资产路径和包内行号关联工程快照，行号只在所属资产内唯一。 */
+export function index_project_items(items, assets) {
+  if (!Array.isArray(items))
+    throw new Error("Expected project items array from ws.readDataset('items')");
+  const index = new Map();
+  for (const item of items) {
+    if (assets.has(item?.file_path) && Number.isInteger(item.row_number)) {
+      index.set(`${item.file_path}\0${item.row_number}`, item);
+    }
+  }
+  return index;
+}
 
 /** 局部排版变更整册发布，中途失败保留旧清单。 */
 function save_book(root, book) {
@@ -26,14 +40,40 @@ function save_book(root, book) {
   }
 }
 
+/** 在目标同卷独占暂存目录，整册生成后才竞争目标名。成功改名后暂存路径已不再归本次操作。 */
+export async function publish_directory(target, build) {
+  const parent = path.dirname(target);
+  await mkdir(parent, { recursive: true });
+  const stage = await mkdtemp(path.join(parent, ".image-"));
+  try {
+    const result = await build(stage);
+    await rename(stage, target, { overwrite: false });
+    return result;
+  } catch (cause) {
+    try {
+      await remove(stage, { recursive: true, force: true });
+    } catch (cleanup) {
+      throw new AggregateError([cause, cleanup], "Image operation and cleanup failed.", { cause });
+    }
+    throw cause;
+  }
+}
+
+/** 扫描和编辑会原地写入掩码。设备回退时重新生成目录，文件占用重试则复用已有结果。 */
+function build_image_directory(output, build) {
+  const target = path.resolve(output);
+  return run_with_webgpu_fallback(async () => {
+    if (existsSync(target)) throw new Error(`Image work directory already exists: ${target}`);
+    const result = await publish_directory(target, build);
+    return { directory: target, ...result };
+  });
+}
+
 /** 整册共享识别会话。选字前只生成原稿与候选区域。 */
 export async function scan(sources, directory, device = "auto") {
   if (sources.length === 0) throw new Error("At least one source image is required");
-  const target = path.resolve(directory);
-  if (existsSync(target)) throw new Error("Image work directory already exists");
-  const stage = path.join(path.dirname(target), `.${path.basename(target)}-${randomUUID()}`);
-  await mkdir(path.join(stage, "originals"), { recursive: true });
-  try {
+  return build_image_directory(directory, async (stage) => {
+    await mkdir(path.join(stage, "originals"), { recursive: true });
     const pageSpecs = [];
     for (const source of sources) {
       const relativePath = source.relativePath.replaceAll("\\", "/");
@@ -52,16 +92,13 @@ export async function scan(sources, directory, device = "auto") {
     }
     const scanned = await pixels("scan", { pages: pageSpecs, output: stage }, device);
     if (scanned.pages.length !== pageSpecs.length) throw new Error("Invalid image scan result");
-    renameSync(stage, target);
     return {
-      directory: target,
       pages: scanned.pages,
-      sheets: scanned.sheets,
+      annotatedPages: scanned.annotatedPages,
+      sheetCount: scanned.sheetCount,
       ...(scanned.runtime ? { runtime: scanned.runtime } : {}),
     };
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+  });
 }
 
 /** 查看目标气泡组的 OCR 编号，预览保持整页。 */
@@ -81,9 +118,14 @@ export async function inspect_page(directory, target, output) {
   const preview = path.resolve(output);
   if (path.extname(preview).toLowerCase() !== ".png" || existsSync(preview))
     throw new Error("Page preview requires a new PNG path");
+  const resolved = path.resolve(directory);
+  // 兼容直接传入只读展开目录（如 `sources/<asset>`）或准备目录（其下含 `package/`）。
+  const root = existsSync(path.join(resolved, IMAGE_STATE_MEMBER))
+    ? resolved
+    : path.join(resolved, "package");
   return pixels("inspect_page", {
     ...target,
-    root: path.resolve(directory, "package"),
+    root,
     maxEdge: AGENT_IMAGE_MAX_EDGE,
     output: preview,
   });
@@ -98,29 +140,21 @@ export async function edit_regions(directory, edits, output, options = {}) {
   const previousPackage = path.join(previousRoot, "package");
   read_image_package_manifest(previousPackage); // 提前拦截非法源目录。
 
-  const target = path.resolve(output);
-  if (existsSync(target)) throw new Error("Image package work directory already exists");
-  const stage = path.join(path.dirname(target), `.${path.basename(target)}-${randomUUID()}`);
-  const packageDirectory = path.join(stage, "package");
-  try {
-    await mkdir(stage, { recursive: true });
+  return build_image_directory(output, async (stage) => {
+    const packageDirectory = path.join(stage, "package");
     await cp(previousPackage, packageDirectory, { recursive: true });
     const partitionFile = path.join(previousRoot, "partitions.json");
     if (existsSync(partitionFile)) copyFileSync(partitionFile, path.join(stage, "partitions.json"));
     const edited = await pixels("edit_regions", { root: packageDirectory, edits }, device);
     const { book } = read_image_package_manifest(packageDirectory); // 合并编辑后校验整包契约与页序。
-    renameSync(stage, target);
     return {
-      directory: target,
       pages: book.pages.length,
       items: select_image_regions(book).size,
       created: edited.created,
       updated: edited.updated,
       ...(edited.runtime ? { runtime: edited.runtime } : {}),
     };
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+  });
 }
 
 /** 纠正一个气泡组，生成可原子替换的完整资产。 */
@@ -139,14 +173,11 @@ export async function prepare_book(directory, selected, output, options = {}, re
   const correction = repair?.correction;
   const update = repair?.previous;
   const root = path.resolve(directory);
-  const target = path.resolve(output);
-  if (existsSync(target)) throw new Error("Image package work directory already exists");
 
-  const stage = path.join(path.dirname(target), `.${path.basename(target)}-${randomUUID()}`);
-  const packageDirectory = path.join(stage, "package");
-  const previousDirectory = update ? path.resolve(update, "package") : undefined;
-  await mkdir(packageDirectory, { recursive: true });
-  try {
+  return build_image_directory(output, async (stage) => {
+    const packageDirectory = path.join(stage, "package");
+    const previousDirectory = update ? path.resolve(update, "package") : undefined;
+    await mkdir(packageDirectory, { recursive: true });
     const previous = previousDirectory && read_image_package_manifest(previousDirectory);
     const partitionFile = update && path.resolve(update, "partitions.json");
     const partitions =
@@ -246,16 +277,12 @@ export async function prepare_book(directory, selected, output, options = {}, re
     // 后续局部消字仍可用同一次扫描定位新格。纠错记录留在工作目录。
     if (partitions.length)
       await writeFile(path.join(stage, "partitions.json"), JSON.stringify(partitions));
-    renameSync(stage, target);
     return {
-      directory: target,
       pages: book.pages.length,
       items: select_image_regions(book).size,
       ...(prepared.runtime ? { runtime: prepared.runtime } : {}),
     };
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
+  });
 }
 
 /** 由整泡或子格定位同一组，只改准备目录中的版式。 */
@@ -275,25 +302,41 @@ export function set_image_bubble_layout(directory, { pageId, regionId }, layout)
   return { status: "prepared" };
 }
 
-/** 先核对整批字号，再一次保存清单。空值清除固定字号。 */
+const FONT_SIZE_BOX_ALLOWANCE = 1.1; // 放宽 10% 余量，仅拦截物理上连单字都无法容纳的明显过大字号。
+
+/** 先核对整批字号与区域框尺寸合理性，再一次保存清单。空值清除固定字号。 */
 export function set_image_font_sizes(directory, fontSizes) {
-  const root = path.resolve(directory, "package");
+  const resolved = path.resolve(directory);
+  const root = path.join(resolved, "package");
   const { book } = read_image_package_manifest(root);
   const sizes = read_image_font_sizes(book, fontSizes);
   for (const page of book.pages) {
     for (const region of page.regions) {
       const size = sizes.get(page.pageId + "/" + region.regionId);
-      if (size === null) delete region.fontSize;
-      else if (size !== undefined) region.fontSize = size;
+      if (size === undefined) continue;
+      if (size === null) {
+        delete region.fontSize;
+        continue;
+      }
+      const [, , width, height] = region.box;
+      const limit = Math.min(width, height) * FONT_SIZE_BOX_ALLOWANCE;
+      if (size > limit) {
+        throw new Error(
+          `Font size ${size} exceeds region ${region.regionId} box (${width}x${height}) on page ${page.pageId}`,
+        );
+      }
+      region.fontSize = size;
     }
   }
   save_book(root, book);
+  return { directory: resolved, updated: sizes.size };
 }
 
 /** 先核对整批区域目标与包契约，再一次原子保存清单。 */
 function update_image_regions(directory, updates, label, apply) {
   if (!Array.isArray(updates)) throw new Error(`Invalid image ${label}`);
-  const root = path.resolve(directory, "package");
+  const resolved = path.resolve(directory);
+  const root = path.join(resolved, "package");
   const { book, records } = read_image_package_manifest(root);
   const targets = new Map(
     book.pages.flatMap((page) =>
@@ -309,18 +352,19 @@ function update_image_regions(directory, updates, label, apply) {
   }
   read_image_book(book, records); // 复用包契约校验修改后的字段类型与取值范围。
   save_book(root, book);
+  return { directory: resolved, updated: updates.length };
 }
 
 /** 先核对整批文字颜色目标与 RGB 契约，再一次保存清单。 */
 export function set_image_text_colors(directory, textColors) {
-  update_image_regions(directory, textColors, "text colors", (region, { textColor }) => {
+  return update_image_regions(directory, textColors, "text colors", (region, { textColor }) => {
     region.textColor = textColor;
   });
 }
 
 /** 先核对整批旋转角目标与范围契约，再一次保存清单。传 0 或 null 清除旋转归正。 */
 export function set_image_angles(directory, angles) {
-  update_image_regions(directory, angles, "angles", (region, { angle }) => {
+  return update_image_regions(directory, angles, "angles", (region, { angle }) => {
     if (angle === null || angle === 0) delete region.angle;
     else if (angle === undefined) throw new Error("Invalid image angles"); // 避免缺省字段经 Optional 放行后静默归正。
     else region.angle = angle;

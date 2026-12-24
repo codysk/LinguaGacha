@@ -246,7 +246,7 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
     binding.promptAbort = prompt_abort;
     const done = Promise.withResolvers<void>();
     binding.promptDone = done.promise;
-    this.services.app.settings.set_transient_overrides(build_session_overrides(binding.outputDir));
+    this.services.app.settings.update_app_settings(build_session_overrides(binding.outputDir));
     let mapper: AcpAgentEventMapper | null = null;
     try {
       await this.ensure_project(binding);
@@ -262,7 +262,7 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
       const turn = ++binding.turnCount;
       let summary: AgentRunSummary;
       try {
-        summary = await agent.run_to_completion(text, combined_signal);
+        summary = await agent.run_unattended(text, combined_signal);
       } catch (error) {
         mapper.finish(combined_signal.aborted ? "cancelled" : "error");
         await mapper.drain().catch(() => undefined); // 保留原始执行故障，不让次生排水错误覆盖它。
@@ -305,7 +305,6 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
       done.resolve();
       if (binding.promptDone === done.promise) binding.promptDone = null;
       if (binding.promptAbort === prompt_abort) binding.promptAbort = null;
-      this.services.app.settings.set_transient_overrides(null);
       binding.mapper = null;
       if (this.active === binding) this.active = null;
     }

@@ -1,5 +1,4 @@
 import type { LocaleKey } from "@frontend/app/locale/locale-context";
-export type { AgentInputRequest } from "@shared/agent-input-steps";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
 
@@ -31,6 +30,8 @@ export type ProofreadingLookupIntent = {
 export type SkillLookupIntent = { name: string };
 /** 点击工作区文件引用跳转到文件页时的一次性定位意图，按工程隔离。 */
 export type FilesLookupIntent = { file_path: string };
+
+export type { AgentInputRequest } from "@shared/agent-input-steps";
 
 type NavigationItem = {
   id: RouteId;

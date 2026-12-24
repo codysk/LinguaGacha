@@ -7,7 +7,8 @@ import type { ProxyResolver } from "../../native/proxy-route";
 import type { BackendWorkerExecution } from "../worker/worker-execution";
 import { AcpAgentBackendRuntime } from "../acp-agent/acp-agent-backend-runtime";
 import { serve_acp_agent_stdio } from "../acp-agent/acp-agent-server";
-import { AgentRuntimeHost, collect_failure } from "./agent-runtime-host";
+import { AgentRuntimeHost } from "./agent-runtime-host";
+import { BackendResources, collect_failure } from "./backend-resources";
 
 export type AcpAgentRuntimeHostOptions = Readonly<{
   defaultAppLanguage: AppLanguage;
@@ -28,39 +29,44 @@ export class AcpAgentRuntimeHost {
 
   public async run(): Promise<void> {
     const failures: unknown[] = [];
+    let resources: BackendResources | undefined;
+    let host: AgentRuntimeHost | undefined;
     let runtime: AcpAgentBackendRuntime | null = null;
-    const host = new AgentRuntimeHost({
-      defaultAppLanguage: this.options.defaultAppLanguage,
-      appRoot: this.options.appRoot,
-      resources: this.options.resources,
-      logTargets: { console: false, window: false },
-      proxyResolver: this.options.proxyResolver,
-      workerExecution: this.options.workerExecution,
-      hosts: {
-        ...this.options.hosts,
+    try {
+      resources = await BackendResources.start({
+        defaultAppLanguage: this.options.defaultAppLanguage,
+        appRoot: this.options.appRoot,
+        builtinRoot: this.options.resources.builtinRoot,
+        readOnlySettings: { configPath: null },
+        logTargets: { console: false, window: false },
+        proxyResolver: this.options.proxyResolver,
+      });
+      host = await AgentRuntimeHost.start({
+        resources,
+        appResources: this.options.resources,
+        workerExecution: this.options.workerExecution,
+        imageHost: this.options.hosts.imageHost,
+        imageTextHost: this.options.hosts.imageTextHost,
+        pdfHost: this.options.hosts.pdfHost,
         openDirectory: async () => undefined,
         pickSavePath: async () => null,
-      },
-      publishEvent: (topic, payload) => runtime?.publish_event(topic, payload),
-      questionWait: (project) => runtime?.question_wait(project),
-      additionalTools: (project) => runtime?.additional_tools(project) ?? [],
-      authorizeWorkspaceRun: (project, request, signal) => {
-        if (runtime === null) throw new Error("ACP Agent runtime is not ready.");
-        return runtime.authorize_workspace_run(project, request, signal);
-      },
-    });
-    try {
-      const { services } = await host.start();
-      runtime = new AcpAgentBackendRuntime(services);
+        publishEvent: () => undefined,
+        publishAgent: (topic, payload) => runtime?.publish_event(topic, payload),
+        questionWait: (project) => runtime?.question_wait(project),
+        additionalTools: (project) => runtime?.additional_tools(project) ?? [],
+        authorizeWorkspaceRun: (project, request, signal) => {
+          if (runtime === null) throw new Error("ACP Agent runtime is not ready.");
+          return runtime.authorize_workspace_run(project, request, signal);
+        },
+      });
+      runtime = new AcpAgentBackendRuntime(host.services);
       await serve_acp_agent_stdio(runtime);
     } catch (error) {
       failures.push(error);
     }
     await collect_failure(failures, async () => await runtime?.close());
-    await host.release_services(failures, async (services, shared) => {
-      await collect_failure(shared, async () => await services?.dispose());
-    });
-    await host.dispose_resources(failures);
+    await host?.dispose(failures);
+    await collect_failure(failures, () => resources?.dispose());
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) {
       throw new AggregateError(failures, "ACP Agent execution or Backend cleanup failed.");

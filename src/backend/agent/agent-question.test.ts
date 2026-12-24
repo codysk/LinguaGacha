@@ -60,7 +60,7 @@ it("注入等待期限后到期采用第 1 项，回答、取消与中止都先�
   vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
   try {
     const asked: AgentPendingQuestion[] = [];
-    const coordinator = new AgentQuestionCoordinator(() => undefined, {
+    const coordinator = new AgentQuestionCoordinator(() => undefined, false, {
       timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
       onAsked: (pending) => asked.push(pending),
     });
@@ -101,7 +101,7 @@ it("宿主回答器可直接恢复工具，无法回答时保留原等待与超�
   vi.useFakeTimers(FAKE_TIMEOUT_ONLY);
   try {
     const responses: Array<AgentPendingQuestion["id"]> = [];
-    const coordinator = new AgentQuestionCoordinator(() => undefined, {
+    const coordinator = new AgentQuestionCoordinator(() => undefined, false, {
       timeoutMs: AGENT_QUESTION_TIMEOUT_MS,
       answer: async (pending) => {
         responses.push(pending.id);
@@ -129,6 +129,7 @@ it("宿主回答器失败或返回非法选项时拒绝当前工具、清除待�
     () => {
       order.push(`change:${coordinator.read_pending()?.id ?? "none"}`);
     },
+    false,
     {
       answer: async (pending) => {
         order.push(`answer:${pending.id}`);
@@ -159,4 +160,18 @@ it("未注入等待期限时提问一直等到回答，保持有提问卡片的 
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("无人值守模式不挂起，直接采纳推荐首项且不进入待决状态", async () => {
+  const changed = vi.fn();
+  const coordinator = new AgentQuestionCoordinator(changed, true);
+  await expect(coordinator.wait_for_answer("q1", question)).resolves.toEqual({
+    outcome: "selected",
+    optionId: "safe",
+  });
+  expect(changed).not.toHaveBeenCalled();
+
+  const aborted = new AbortController();
+  aborted.abort(new Error("stopped"));
+  expect(() => coordinator.wait_for_answer("q2", question, aborted.signal)).toThrow("stopped");
 });

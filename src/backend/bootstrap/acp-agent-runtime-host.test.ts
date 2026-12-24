@@ -33,7 +33,8 @@ import { AgentWorkspaceService } from "../agent/workspace/service";
 import { PiModelCatalog } from "../llm/pi-model-catalog";
 import { AcpAgentBackendRuntime } from "../acp-agent/acp-agent-backend-runtime";
 import { create_acp_agent_app } from "../acp-agent/acp-agent-server";
-import { AgentRuntimeHost, collect_failure } from "./agent-runtime-host";
+import { AgentRuntimeHost } from "./agent-runtime-host";
+import { BackendResources, collect_failure } from "./backend-resources";
 
 type Scenario = "full_flow" | "followup" | "pending_cancel" | "question_timeout";
 
@@ -245,27 +246,33 @@ function create_host_options(app_root: string) {
     paths.get_agent_system_prompt_path(),
     "Test system prompt.\n{{agent_personality}}",
   );
+  fs.writeFileSync(path.join(builtin_root, "subagent.md"), "Test subagent prompt.");
   fs.writeFileSync(path.join(builtin_root, "personality.md"), "Test personality.");
   return {
-    appRoot: app_root,
-    defaultAppLanguage: "ZH" as const,
-    resources: {
+    resourceOptions: {
+      appRoot: app_root,
+      defaultAppLanguage: "ZH" as const,
       builtinRoot: builtin_root,
-      fontsDirectory: path.join(app_root, "fonts"),
-      binDirectory: path.join(app_root, "bin"),
-      backendParsersDirectory: path.join(app_root, "backend-parsers"),
-      agentNpmCliDirectory: path.join(app_root, "agent-npm-cli"),
-      agentRuntimeDirectory: path.join(app_root, "agent-runtime"),
+      readOnlySettings: { configPath: null },
+      logTargets: { console: false, window: false },
+      proxyResolver: { resolveProxy: async () => "DIRECT" },
     },
-    logTargets: { console: false, window: false },
-    proxyResolver: { resolveProxy: async () => "DIRECT" },
-    workerExecution: { kind: "in_process" as const },
-    hosts: {
+    hostOptions: {
+      appResources: {
+        builtinRoot: builtin_root,
+        fontsDirectory: path.join(app_root, "fonts"),
+        binDirectory: path.join(app_root, "bin"),
+        backendParsersDirectory: path.join(app_root, "backend-parsers"),
+        agentNpmCliDirectory: path.join(app_root, "agent-npm-cli"),
+        agentRuntimeDirectory: path.join(app_root, "agent-runtime"),
+      },
+      workerExecution: { kind: "in_process" as const },
       imageHost: async (): Promise<never> => {
         throw new Error("Unexpected imageHost call");
       },
       openDirectory: async () => undefined,
       pickSavePath: async () => null,
+      publishEvent: () => undefined,
     },
   };
 }
@@ -304,17 +311,19 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
       return { images: [], execution: workspace_execution({ rendered: 1 }) };
     });
 
-    const host = new AgentRuntimeHost({
-      ...create_host_options(app_root.path),
-      publishEvent: (topic, payload) => runtime?.publish_event(topic, payload),
+    const { resourceOptions, hostOptions } = create_host_options(app_root.path);
+    const failures: unknown[] = [];
+    const resources = await BackendResources.start(resourceOptions);
+    const host = await AgentRuntimeHost.start({
+      resources,
+      ...hostOptions,
+      publishAgent: (topic, payload) => runtime?.publish_event(topic, payload),
       questionWait: (project) => runtime?.question_wait(project),
       additionalTools: (project) => runtime?.additional_tools(project) ?? [],
       authorizeWorkspaceRun: (project, request, signal) =>
         runtime!.authorize_workspace_run(project, request, signal),
     });
-
-    const failures: unknown[] = [];
-    const { services } = await host.start();
+    const { services } = host;
     runtime = new AcpAgentBackendRuntime(services);
     try {
       const updates: SessionUpdate[] = [];
@@ -538,10 +547,8 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
       await services.close_project(reopened_id);
     } finally {
       await collect_failure(failures, async () => await runtime?.close());
-      await host.release_services(failures, async (svc, shared) => {
-        await collect_failure(shared, async () => await svc?.dispose());
-      });
-      await host.dispose_resources(failures);
+      await host.dispose(failures);
+      await collect_failure(failures, () => resources.dispose());
     }
     expect(failures).toEqual([]);
   });
@@ -554,13 +561,16 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
     faux_state.step = 0;
 
     let runtime: AcpAgentBackendRuntime | null = null;
-    const host = new AgentRuntimeHost({
-      ...create_host_options(app_root.path),
-      publishEvent: (topic, payload) => runtime?.publish_event(topic, payload),
+    const { resourceOptions, hostOptions } = create_host_options(app_root.path);
+    const failures: unknown[] = [];
+    const resources = await BackendResources.start(resourceOptions);
+    const host = await AgentRuntimeHost.start({
+      resources,
+      ...hostOptions,
+      publishAgent: (topic, payload) => runtime?.publish_event(topic, payload),
       questionWait: (project) => runtime?.question_wait(project),
     });
-    const failures: unknown[] = [];
-    const { services } = await host.start();
+    const { services } = host;
     runtime = new AcpAgentBackendRuntime(services);
     try {
       const test_client = client({ name: "no-elicitation-client" });
@@ -595,10 +605,8 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
     } finally {
       vi.useRealTimers();
       await collect_failure(failures, async () => await runtime?.close());
-      await host.release_services(failures, async (svc, shared) => {
-        await collect_failure(shared, async () => await svc?.dispose());
-      });
-      await host.dispose_resources(failures);
+      await host.dispose(failures);
+      await collect_failure(failures, () => resources.dispose());
     }
     expect(failures).toEqual([]);
   });

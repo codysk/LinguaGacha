@@ -9,7 +9,6 @@ import { AppError } from "../../shared/error";
 import { validate_file_name } from "../../shared/utils/file-name";
 import { PROJECT_FILE_EXTENSION } from "../../shared/project/project-file";
 import type { SettingsSnapshotResponse } from "../../shared/settings";
-import type { ProjectTaskInput } from "../project/project-task-input";
 import { ProjectRegistry } from "../project/project-registry";
 import { BatchRequestService } from "../batch-request/batch-request-service";
 import { BatchTaskRuntime } from "../batch-task/batch-task-runtime";
@@ -35,17 +34,13 @@ import {
   type OutputFolderOpener,
 } from "../file/translation-file-generation-service";
 import type { LogManager, LogWriter } from "../log/log-manager";
-import { LLMClient } from "../llm/llm-client";
+import { LLMClient, type ImageToJpegConverter } from "../llm/llm-client";
 import { PiModelCatalog } from "../llm/pi-model-catalog";
 import { ModelService } from "../model/model-service";
 import { ChatGPTAuthService } from "../auth/chatgpt-auth-service";
 import { ProjectContentService } from "../project/project-content-service";
 import { adapt_project_change } from "../project/project-write-event-adapter";
-import {
-  ProjectDataReader,
-  build_section_revisions_from_meta,
-  type ProjectDataSnapshot,
-} from "../project/project-data-reader";
+import { ProjectDataReader, type ProjectDataSnapshot } from "../project/project-data-reader";
 import { GlobalOperationGate, ProjectOperationGate } from "../runtime-operation-gate";
 import { ProjectLifecycleService } from "../project/project-lifecycle-service";
 import { ProjectSummaryService } from "../project/project-summary-service";
@@ -82,6 +77,7 @@ export interface BackendServicesOptions {
   publishEvent: (topic: string, payload: JsonRecord) => void; // 公开事件的传输方式归入口层选择。
   openOutputFolder: OutputFolderOpener; // GUI 专用副作用，CLI 注入空实现
   workerExecution: BackendWorkerExecution; // 入口层注入的 Backend worker 执行配置
+  convertImageToJpeg?: ImageToJpegConverter; // 可选发送副本转码能力，避免共享层依赖 Agent 模块
 }
 
 export interface BackendAppServices {
@@ -157,6 +153,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
   public readonly logManager: LogManager;
   public openAgent?: (project: OpenProject<Agent>) => Promise<Agent>;
 
+  /** GUI 和 CLI 共用后端服务，平台能力由启动入口注入。 */
   public constructor(private readonly options: BackendServicesOptions) {
     if (options.backendParsersDirectory) {
       configure_javascript_parser(options.backendParsersDirectory);
@@ -187,6 +184,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
       catalog: this.modelCatalog,
       providers: this.modelProviders,
       auth: this.modelAuth,
+      ...(options.convertImageToJpeg ? { convertImageToJpeg: options.convertImageToJpeg } : {}),
     });
     this.game_prepare_worker = new GamePrepareWorker(
       workerExecution.kind === "in_process" ? null : workerExecution.gamePrepareWorkerEntryUrl,
@@ -289,16 +287,9 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
   }
 
   /** 创建提交和运行态安装共用同一生命周期闸。 */
-  public async create_project(
-    body: JsonRecord,
-    on_game_sources_detected?: () => void,
-  ): Promise<JsonRecord> {
+  public async create_project(body: JsonRecord): Promise<JsonRecord> {
     return this.globalGate.run_lifecycle(async (signal) => {
-      const created = await this.lifecycle.create_project_commit(
-        body,
-        signal,
-        on_game_sources_detected,
-      );
+      const created = await this.lifecycle.create_project_commit(body, signal);
       const project = await this.install_project(
         default_native_fs.real_path(created.path),
         created.snapshot,
@@ -335,6 +326,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     });
   }
 
+  /** 一次列出已打开的工程，对话正文由各自的会话连接恢复。 */
   public list_projects(): JsonRecord {
     return {
       projects: [...this.projects.values()].map((project) => this.project_list_receipt(project)),
@@ -359,6 +351,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     };
   }
 
+  /** 工程列表与重连清单共用当前缓存中的工程身份、设置和统计。 */
   public project_snapshot(project: OpenProject<Agent>): { project: JsonRecord } {
     const quality = project.cache.quality.readBlock();
     return {
@@ -385,22 +378,6 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     return this.options.database.read(project.path, (reader) => {
       const manifest = new ProjectDataReader(reader).build_manifest(project.path);
       return { ...manifest, ...this.project_snapshot(project), projectId: project.id };
-    });
-  }
-
-  public apply_task_input(project: OpenProject<Agent>, input: ProjectTaskInput) {
-    return project.gate.run_project_write(async () => {
-      const revisions = build_section_revisions_from_meta(
-        await this.options.database.get_all_meta(project.path),
-      );
-      return project.writes.apply_task_input({
-        projectPath: project.path,
-        expectedSectionRevisions: {
-          quality: revisions.quality ?? 0,
-          prompts: revisions.prompts ?? 0,
-        },
-        input,
-      });
     });
   }
 
@@ -749,6 +726,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     return project;
   }
 
+  /** 工程可以并发运行，顶层状态按优先级汇总，各工程仍保留独立占用。 */
   private read_runtime(): RuntimeActivitySnapshot {
     const projects = Object.fromEntries(
       [...this.projects.values()].map((project) => [project.id, project.gate.get_snapshot()]),
@@ -767,6 +745,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     return { revision: this.runtime_revision, owner, global: { modelTest }, projects };
   }
 
+  /** 只在发布时推进修订，重复读取快照保持同一版本。 */
   private publish_runtime(): void {
     this.runtime_revision++;
     this.publish_event(RUNTIME_ACTIVITY_EVENT_TOPIC, { runtime: this.read_runtime() });
@@ -807,6 +786,7 @@ export class BackendServices<Agent extends ProjectAgentLifecycle = ProjectAgentL
     if (errors.length > 0) throw new AggregateError(errors, "Project cleanup failed.");
   }
 
+  /** 退出时等待所有工程释放资源，再汇总关闭失败。 */
   private async close_projects(): Promise<void> {
     const results = await Promise.allSettled(
       [...this.projects.values()].map((project) => this.dispose_project(project, true)),

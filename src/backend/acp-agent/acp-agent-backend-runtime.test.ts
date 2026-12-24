@@ -26,8 +26,9 @@ function empty_snapshot(): AgentChatSnapshot {
     context: { tokens: 0, compactable: false },
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     tokenSpeed: null,
-    runOutput: null,
+    runOutput: {},
     completedRound: null,
+    subagents: [],
   };
 }
 
@@ -37,7 +38,7 @@ function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}
   let created_project_path: string | null = null;
   const agent = {
     get_snapshot: vi.fn(() => structuredClone(snapshot)),
-    run_to_completion: vi.fn(async (_text: string, signal: AbortSignal) => {
+    run_unattended: vi.fn(async (_text: string, signal: AbortSignal) => {
       signal.throwIfAborted();
       snapshot = {
         ...snapshot,
@@ -83,7 +84,7 @@ function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}
   const close_project = vi.fn(async () => ({}));
   const services = {
     app: {
-      settings: { set_transient_overrides: overrides },
+      settings: { update_app_settings: overrides },
       metadata: { read_version_or_default: () => "0.153.0" },
     },
     create_project,
@@ -144,7 +145,7 @@ it("首轮创建保留工程、固定输出设置并把 root 内 resource_link �
       source_paths: [],
       languages: { source_language: "ALL", target_language: "ZH" },
     });
-    const sent = vi.mocked(fixture.agent.run_to_completion).mock.calls[0]?.[0];
+    const sent = vi.mocked(fixture.agent.run_unattended).mock.calls[0]?.[0];
     expect(sent).toContain("翻译这本漫画");
     expect(sent).toContain(`@file(${JSON.stringify(fs.realpathSync(source))})`);
     expect(sent?.match(/@skill\(/gu)).toHaveLength(4);
@@ -159,7 +160,6 @@ it("首轮创建保留工程、固定输出设置并把 root 内 resource_link �
           ),
         }),
       ],
-      [null],
     ]);
 
     expect(updates).toEqual(
@@ -196,7 +196,7 @@ it("首轮创建保留工程、固定输出设置并把 root 内 resource_link �
       ],
     });
     expect(fixture.create_project).toHaveBeenCalledOnce();
-    const second_sent = vi.mocked(fixture.agent.run_to_completion).mock.calls[1]?.[0];
+    const second_sent = vi.mocked(fixture.agent.run_unattended).mock.calls[1]?.[0];
     expect(second_sent).toContain("再检查一次术语");
     expect(second_sent).toContain(`@file(${JSON.stringify(fs.realpathSync(source))})`);
     expect(second_sent).not.toContain("@skill("); // 后续轮次不强制套用首轮四步翻译模板。
@@ -254,7 +254,7 @@ it("忽略 SQLite 副文件不误报已产出译文，并保留回合错误诊�
       }),
     );
 
-    vi.mocked(fixture.agent.run_to_completion).mockResolvedValueOnce({
+    vi.mocked(fixture.agent.run_unattended).mockResolvedValueOnce({
       status: "error",
       usage: empty_snapshot().usage,
       contextWindow: 128_000,
@@ -278,7 +278,7 @@ it("直接 runtime.close 会中止在途 prompt 并等待结算，MCP 启动失�
   const fixture = fixture_services();
   const entered = Promise.withResolvers<void>();
   let aborted = false;
-  vi.mocked(fixture.agent.run_to_completion).mockImplementationOnce(async (_text, signal) => {
+  vi.mocked(fixture.agent.run_unattended).mockImplementationOnce(async (_text, signal) => {
     entered.resolve();
     await new Promise<void>((resolve) => {
       signal.addEventListener(
@@ -372,7 +372,7 @@ it("close 等活动 prompt 完整结算后再卸载工程", async () => {
   const fixture = fixture_services();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  vi.mocked(fixture.agent.run_to_completion).mockImplementationOnce(async () => {
+  vi.mocked(fixture.agent.run_unattended).mockImplementationOnce(async () => {
     entered.resolve();
     await release.promise;
     return { status: "stopped", usage: empty_snapshot().usage, contextWindow: null };

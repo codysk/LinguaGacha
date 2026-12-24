@@ -23,7 +23,7 @@ type PendingQuestion = {
   timeout: ReturnType<typeof setTimeout> | null; // 仅宿主注入超时时存在，随问题清除
 };
 
-/** 无人在场时的提问等待策略；缺省表示一直等到用户回答或运行中止。 */
+/** 宿主接管提问时的等待策略；缺省表示一直等到用户回答或运行中止。 */
 export type AgentQuestionWaitOptions = Readonly<{
   timeoutMs?: number;
   onAsked?: (question: AgentPendingQuestion) => void; // 配置超时的宿主没有提问卡片，提问时通知它留痕
@@ -37,9 +37,10 @@ export type AgentQuestionWaitOptions = Readonly<{
 export class AgentQuestionCoordinator {
   private pending: PendingQuestion | null = null;
 
-  /** `AgentService` 同步发布问题与输入队列状态。 */
+  /** 仅交互模式需要通知界面刷新提问和输入队列。 */
   public constructor(
     private readonly on_change: () => void,
+    private readonly unattended = false,
     private readonly wait: AgentQuestionWaitOptions = {},
   ) {}
 
@@ -53,13 +54,16 @@ export class AgentQuestionCoordinator {
     return this.pending !== null;
   }
 
-  /** 发布提问，并把用户回答留在原工具 Promise 中。 */
+  /** 先检查取消。交互模式发布待答问题，无人值守模式直接返回首项。 */
   public wait_for_answer(
     tool_call_id: string,
     question: AgentQuestion,
     signal?: AbortSignal,
   ): Promise<AgentQuestionResult> {
     signal?.throwIfAborted();
+    if (this.unattended) {
+      return Promise.resolve({ outcome: "selected", optionId: question.options[0].id });
+    }
     if (this.pending !== null) throw new AppErrors.AppError("runtime.busy");
     const { promise, resolve, reject } = Promise.withResolvers<AgentQuestionResult>();
     const on_abort = () => this.reset(signal?.reason);

@@ -1,280 +1,91 @@
-import {
-  ALL_LANGUAGE_CODE,
-  normalize_source_language_code,
-  normalize_target_language_code,
-  type ConfiguredSourceLanguageCode,
-  type TargetLanguageCode,
-} from "../domain/language";
-import { DEFAULT_PROJECT_LANGUAGE_SETTINGS } from "../domain/project-settings";
+import path from "node:path";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { normalize_target_language_code, type TargetLanguageCode } from "../domain/language";
 
-export type CLICommandName = "translate" | "agent" | "acp";
+/** 入口一次性解析绝对路径。任务和事件共用同一份参数，提示词保留命令行原文。 */
+export type CLICommandOptions = Readonly<
+  {
+    outputDir: string;
+    targetLanguage: TargetLanguageCode;
+    configPath: string | null;
+  } & ({ command: "translate"; inputPath: string } | { command: "run"; prompt: string })
+>;
 
-export type CLIParseResult =
-  | { kind: "help"; command?: CLICommandName }
-  | { kind: "version" }
-  | { kind: "command"; command: CLICommandOptions | CLIAgentCommandOptions | CLIACPCommandOptions };
+type CLIParseResult =
+  | CLICommandOptions
+  | { command: "acp" }
+  | { command: "help" }
+  | { command: "version" };
 
-export interface CLIACPCommandOptions {
-  command: "acp";
-}
+/** 入口只对用法错误返回退出码 `2`。 */
+export class CLIUsageError extends Error {}
 
-export interface CLICommandOptions {
-  command: "translate";
-  inputPaths: string[]; // 保留用户输入顺序，文件域会进一步过滤支持格式
-  outputDir: string; // CLI 唯一输出位置，任务产物会覆盖同名文件
-  sourceLanguage: ConfiguredSourceLanguageCode;
-  targetLanguage: TargetLanguageCode;
-  resources: CLICommandResources; // 只接受本次 CLI 外部文件，不读取 GUI 默认预设
-}
+const COMMON_OPTIONS = {
+  "target-language": { type: "string", short: "t" },
+  output: { type: "string", short: "o" },
+  config: { type: "string", short: "c" },
+  help: { type: "boolean", short: "h" },
+} as const;
 
-/** Agent 命令把输入交给产品 Agent，按 GUI 拖入来源的默认指令执行。 */
-export interface CLIAgentCommandOptions {
-  command: "agent";
-  inputPaths: string[]; // 本机路径，只做存在性校验，由 Agent 的来源调查识别材料
-  outputDir: string; // 译图与工程 .lg 的保留位置，目录须已存在
-  sourceLanguage: ConfiguredSourceLanguageCode; // 省略时沿用 GUI 新建工程的默认语言
-  targetLanguage: TargetLanguageCode;
-  promptPath: string | null; // 可选，替换默认指令正文，步骤列表仍由 CLI 生成
-}
+// 让 `parseArgs` 按子命令拒绝不适用的选项和位置参数。
+const OPTIONS = {
+  translate: { ...COMMON_OPTIONS, input: { type: "string", short: "i" } },
+  run: { ...COMMON_OPTIONS, prompt: { type: "string", short: "p" } },
+  acp: { help: { type: "boolean", short: "h" } },
+} as const;
 
-export interface CLICommandResources {
-  promptPath: string | null; // 写入翻译提示词
-  glossaryPath: string | null; // 仅服务翻译任务术语表
-  preReplacementPath: string | null; // 仅服务翻译任务译前替换
-  postReplacementPath: string | null; // 仅服务翻译任务译后替换
-  textPreservePath: string | null; // 仅服务翻译任务自定义文本保护
-}
-
-/**
- * 命令行参数错误由入口统一输出用法并返回退出码 2。
- */
-export class CLIUsageError extends Error {
-  public readonly exitCode = 2; // 2 表示命令行参数错误，和常见 CLI 约定对齐
-
-  /**
-   * usage 错误只承载给用户看的短信息，不包装内部异常。
-   */
-  public constructor(message: string) {
-    super(message);
-    this.name = "CLIUsageError";
+/** Node 把短选项后的等号计入值。先将 `-p=...` 等写法转成长选项，保留值内的等号和短横线。 */
+function parse_options<T extends ParseArgsOptionsConfig>(args: string[], options: T) {
+  const normalized = args.map((arg) => {
+    if (arg[2] !== "=" || !arg.startsWith("-")) return arg;
+    const option = Object.entries(options).find(([, opt]) => opt.short === arg[1]);
+    return option ? "--" + option[0] + arg.slice(2) : arg;
+  });
+  try {
+    return parseArgs({ args: normalized, options }).values;
+  } catch (cause) {
+    if (!(cause instanceof TypeError)) throw cause;
+    throw new CLIUsageError(cause.message, { cause });
   }
 }
 
-/**
- * 解析第一阶段 CLI 参数；全局只保留 help/version，业务参数全部挂在命令下。
- */
-export function parse_cli_args(argv: string[]): CLIParseResult {
-  const tokens = [...argv];
-  const first_token = tokens.shift();
-  if (first_token === undefined || first_token === "--help") {
-    return { kind: "help" };
-  }
-  if (first_token === "--version") {
-    return { kind: "version" };
-  }
-  if (first_token !== "translate" && first_token !== "agent" && first_token !== "acp") {
-    throw new CLIUsageError(`Unknown command: ${first_token}`);
-  }
-  if (tokens.includes("--help")) {
-    return { kind: "help", command: first_token };
-  }
-  if (first_token === "acp") {
-    if (tokens.length > 0) throw new CLIUsageError(`Unknown option: ${tokens[0]}`);
-    return { kind: "command", command: { command: "acp" } };
-  }
-  if (first_token === "agent") {
-    return { kind: "command", command: parse_agent_command_options(tokens) };
-  }
-  return { kind: "command", command: parse_command_options(first_token, tokens) };
-}
+/** 帮助和版本无需任务参数。其余调用必须指定目标语言和对应的输入。 */
+export function parse_cli_args([command, ...args]: readonly string[]): CLIParseResult {
+  if (command === undefined || command === "--help" || command === "-h") return { command: "help" };
+  if (command === "--version" || command === "-v") return { command: "version" };
+  if (command !== "translate" && command !== "run" && command !== "acp")
+    throw new CLIUsageError(`Unknown command: ${command}`);
 
-/**
- * Agent 命令的语言与指令可选；输出目录必须已存在，Agent 写回时直接使用该目录。
- */
-function parse_agent_command_options(tokens: string[]): CLIAgentCommandOptions {
-  const input_paths: string[] = [];
-  let output_dir = "";
-  let source_language: string | undefined;
-  let target_language: string | undefined;
-  let prompt_path: string | null = null;
-
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index] ?? "";
-    const value = tokens[index + 1];
-    if (token === "--input") {
-      input_paths.push(read_option_value(token, value));
-      index += 1;
-    } else if (token === "--output-dir") {
-      output_dir = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--source-language") {
-      source_language = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--target-language") {
-      target_language = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--prompt") {
-      prompt_path = normalize_resource_path(read_option_value(token, value), token, [".txt"]);
-      index += 1;
-    } else {
-      throw new CLIUsageError(`Unknown option: ${token}`);
-    }
+  if (command === "acp") {
+    const values = parse_options(args, OPTIONS.acp);
+    return values.help ? { command: "help" } : { command: "acp" };
   }
 
-  const outputDir = require_non_empty_text(output_dir, "--output-dir");
-  const normalized_target =
-    target_language === undefined
-      ? DEFAULT_PROJECT_LANGUAGE_SETTINGS.target_language
-      : normalize_target_language_code(target_language);
-  if (normalized_target === null) {
-    throw new CLIUsageError(`Unsupported target language: ${target_language}`);
+  const values =
+    command === "translate"
+      ? parse_options(args, OPTIONS.translate)
+      : parse_options(args, OPTIONS.run);
+  if (values.help) return { command: "help" };
+  for (const [name, value] of Object.entries(values)) {
+    if (typeof value === "string" && !value.trim())
+      throw new CLIUsageError(`Missing value for --${name}`);
   }
-  const normalized_source =
-    source_language === undefined
-      ? DEFAULT_PROJECT_LANGUAGE_SETTINGS.source_language
-      : normalize_source_language_code(source_language);
-  if (normalized_source === null) {
-    throw new CLIUsageError(`Unsupported source language: ${source_language}`);
+  const targetLanguage = normalize_target_language_code(values["target-language"] ?? "");
+  if (targetLanguage === null) throw new CLIUsageError("Missing or unsupported --target-language.");
+  const common = { targetLanguage, configPath: values.config ? path.resolve(values.config) : null };
+  const output = values.output ? path.resolve(values.output) : undefined;
+
+  if ("input" in values && values.input) {
+    const inputPath = path.resolve(values.input);
+    return {
+      ...common,
+      command: "translate",
+      inputPath,
+      outputDir: output ?? path.dirname(inputPath),
+    };
   }
-  return {
-    command: "agent",
-    inputPaths: require_non_empty_list(input_paths, "--input"),
-    outputDir,
-    sourceLanguage: normalized_source,
-    targetLanguage: normalized_target,
-    promptPath: prompt_path,
-  };
-}
-
-/**
- * 将命令参数收窄成 job 输入；重复 --input 会被保留，后续文件域按路径身份去重。
- */
-function parse_command_options(command: "translate", tokens: string[]): CLICommandOptions {
-  const input_paths: string[] = [];
-  let output_dir = "";
-  let source_language: string = ALL_LANGUAGE_CODE; // 省略时关闭语言预过滤，显式空值仍须校验。
-  let target_language = "";
-  const resources = create_empty_command_resources();
-
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index] ?? "";
-    const value = tokens[index + 1];
-    if (token === "--input") {
-      input_paths.push(read_option_value(token, value));
-      index += 1;
-    } else if (token === "--output-dir") {
-      output_dir = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--source-language") {
-      source_language = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--target-language") {
-      target_language = read_option_value(token, value);
-      index += 1;
-    } else if (token === "--prompt") {
-      resources.promptPath = normalize_resource_path(read_option_value(token, value), token, [
-        ".txt",
-      ]);
-      index += 1;
-    } else if (token === "--glossary") {
-      resources.glossaryPath = normalize_resource_path(read_option_value(token, value), token, [
-        ".json",
-        ".xlsx",
-      ]);
-      index += 1;
-    } else if (token === "--pre-replacement") {
-      resources.preReplacementPath = normalize_resource_path(
-        read_option_value(token, value),
-        token,
-        [".json", ".xlsx"],
-      );
-      index += 1;
-    } else if (token === "--post-replacement") {
-      resources.postReplacementPath = normalize_resource_path(
-        read_option_value(token, value),
-        token,
-        [".json", ".xlsx"],
-      );
-      index += 1;
-    } else if (token === "--text-preserve") {
-      resources.textPreservePath = normalize_resource_path(read_option_value(token, value), token, [
-        ".json",
-        ".xlsx",
-      ]);
-      index += 1;
-    } else {
-      throw new CLIUsageError(`Unknown option: ${token}`);
-    }
+  if ("prompt" in values && values.prompt) {
+    return { ...common, command: "run", prompt: values.prompt, outputDir: output ?? process.cwd() };
   }
-
-  const inputPaths = require_non_empty_list(input_paths, "--input");
-  const outputDir = require_non_empty_text(output_dir, "--output-dir");
-  const sourceLanguage = normalize_source_language_code(source_language);
-  if (sourceLanguage === null)
-    throw new CLIUsageError(`Unsupported source language: ${source_language}`);
-  const targetLanguage = normalize_target_language_code(target_language);
-  if (targetLanguage === null)
-    throw new CLIUsageError(`Unsupported target language: ${target_language}`);
-  return { command, inputPaths, outputDir, sourceLanguage, targetLanguage, resources };
-}
-
-/**
- * CLI 资源默认全部关闭，只有显式传入外部文件才写入临时工程。
- */
-function create_empty_command_resources(): CLICommandResources {
-  return {
-    promptPath: null,
-    glossaryPath: null,
-    preReplacementPath: null,
-    postReplacementPath: null,
-    textPreservePath: null,
-  };
-}
-
-/**
- * 资源路径只做语法和扩展名收窄，真实存在性留给 job 文件边界统一检查。
- */
-function normalize_resource_path(
-  value: string,
-  option_name: string,
-  extensions: readonly string[],
-): string {
-  const normalized_value = require_non_empty_text(value, option_name);
-  const lower_value = normalized_value.toLowerCase();
-  if (!extensions.some((extension) => lower_value.endsWith(extension))) {
-    throw new CLIUsageError(`${option_name} only supports ${extensions.join(" / ")} files`);
-  }
-  return normalized_value;
-}
-
-/**
- * 读取带值参数，避免把下一个参数名误当作值。
- */
-function read_option_value(option_name: string, value: string | undefined): string {
-  if (value === undefined || value.startsWith("--")) {
-    throw new CLIUsageError(`Missing value for ${option_name}`);
-  }
-  return value.trim();
-}
-
-/**
- * 列表型参数至少出现一次，空字符串输入不进入 job。
- */
-function require_non_empty_list(values: string[], option_name: string): string[] {
-  const normalized_values = values.map((value) => value.trim()).filter((value) => value !== "");
-  if (normalized_values.length === 0) {
-    throw new CLIUsageError(`Missing required option ${option_name}`);
-  }
-  return normalized_values;
-}
-
-/**
- * 文本型参数必须提供非空值。
- */
-function require_non_empty_text(value: string, option_name: string): string {
-  const normalized_value = value.trim();
-  if (normalized_value === "") {
-    throw new CLIUsageError(`Missing required option ${option_name}`);
-  }
-  return normalized_value;
+  throw new CLIUsageError(command === "translate" ? "Missing --input." : "Missing --prompt.");
 }

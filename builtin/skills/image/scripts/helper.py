@@ -20,11 +20,11 @@ from PIL import Image
 
 # 隔离模式不含脚本目录，从技能目录导入同包模块。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import annotate
 import fill
 import layout
 import ocr
 import partition
-import recognize
 import repair
 
 if TYPE_CHECKING:
@@ -68,6 +68,9 @@ INSPECT_GRID_MAJOR = 100  # 刻度参考图主网格间距（归一化单位）�
 INSPECT_GRID_MINOR = 50  # 刻度参考图辅助网格间距（归一化单位）。
 STROKE_CLOSE_RADIUS = 1  # 只闭合纯色底笔画内的像素级缺口，保留字间空隙。
 BUBBLE_OVERMASK_RATIO = 0.85  # 笔画占比过高时，模型可能误选了泡底或光晕。
+PARTIAL_BUBBLE_CONTAIN_RATIO = (
+    0.90  # 早到小框几乎完全落入后续大框的面积占比门槛，用于识别半截重复残框。
+)
 EDIT_RING_RADIUS = 6  # 采样无框笔画或手工选区外环背景的半径（像素）。
 RIDE_STROKE_DILATE = 1  # 骑泡无框真实笔画保护外扩像素，覆盖抗锯齿边缘。
 RECLAIM_COLOR_TOL = 20  # 消字后气泡同色回补的通道色差容差。
@@ -275,8 +278,8 @@ class _RawBubble:
     hits: set[int]  # 当前占有像素覆盖的 OCR 下标集合。
 
 
-def _scan_bubble_masks(raw_masks, supports, shape):
-    """清理单泡碎片与无字空泡、执行嵌套独立小泡让渡，再沿气泡外边界统一内缩。"""
+def _scan_bubble_masks(raw_masks, supports, raw_records, shape):
+    """清理单泡碎片与无字空泡、执行嵌套小泡与半截重复残框的对称让渡，再沿气泡外边界统一内缩。"""
     raw_occupied = np.zeros(shape, np.uint16)  # 原始未内缩气泡占位编号图。
     raw_bubbles: dict[int, _RawBubble] = {}
     for owner, (_, raw_mask) in enumerate(raw_masks, 1):
@@ -292,15 +295,33 @@ def _scan_bubble_masks(raw_masks, supports, shape):
         existing = raw_occupied[roi]
         sub_mask = sub > 0
         j_area = int(np.count_nonzero(sub_mask))
-        # 仅当双方各自承托独立文字且新泡更小时，将交集让渡给嵌套小泡，避免撕裂连体泡重复子框。
-        yielded = {
-            int(prev)
-            for prev in np.unique(existing[sub_mask])
-            if prev
-            and j_area < raw_bubbles[int(prev)].area
-            and (hit_ids - raw_bubbles[int(prev)].hits)
-            and (raw_bubbles[int(prev)].hits - hit_ids)
-        }
+        # 两种对称让渡：
+        # 1) 嵌套独立小泡：新泡更小，且双方各自承托独立文字，保留内嵌小泡边界；
+        # 2) 半截重复残框：旧泡更小、几乎完全落入新泡内、文字被新泡真包含且切穿新泡独有文字核，
+        #    交由完整大泡整片收回，再由下游 `partition.split_bubble` 沿物理轮廓分格。
+        yielded = set()
+        for prev_raw in np.unique(existing[sub_mask]):
+            prev = int(prev_raw)
+            if not prev:
+                continue
+            item = raw_bubbles[prev]
+            extra_hits = hit_ids - item.hits
+            if not extra_hits:
+                continue
+            prev_only = item.hits - hit_ids
+            if j_area < item.area and prev_only:
+                yielded.add(prev)
+            elif (
+                item.area < j_area
+                and not prev_only
+                and int(np.count_nonzero((existing == prev) & sub_mask))
+                >= item.area * PARTIAL_BUBBLE_CONTAIN_RATIO
+            ):
+                extra_cores = partition.core_mask(
+                    sub_mask.shape, [raw_records[i] for i in extra_hits], (bx, by)
+                )
+                if np.any((existing == prev) & (extra_cores > 0)):
+                    yielded.add(prev)
         claim_mask = sub_mask & (
             (existing == 0)
             if not yielded
@@ -349,13 +370,18 @@ def _scan_bubble_masks(raw_masks, supports, shape):
                 continue
             nx, ny, nw, nh = cv2.boundingRect(p_cleaned)
             p_sub = p_cleaned[ny : ny + nh, nx : nx + nw]
+            new_hits = partition.covered_ocr_ids(
+                p_sub, (px + nx, py + ny), supports, item.hits
+            )
+            if not new_hits:
+                raw_occupied[p_roi][p_cleaned > 0] = 0
+                del raw_bubbles[prev]
+                continue
             raw_bubbles[prev] = _RawBubble(
                 inset=item.inset,
                 box=(px + nx, py + ny, nw, nh),
                 area=int(np.count_nonzero(p_sub)),
-                hits=partition.covered_ocr_ids(
-                    p_sub, (px + nx, py + ny), supports, item.hits
-                ),
+                hits=new_hits,
             )
 
     occupied = np.zeros(shape, np.uint16)  # 外缘内缩后的最终气泡归属编号图。
@@ -391,10 +417,10 @@ def _scan_bubble_masks(raw_masks, supports, shape):
 
 
 def scan_page(spec, root, runtime):
-    """执行单页文字检测、气泡分割、轮廓加文字间距分格与无框归并。"""
+    """执行单页文字检测、气泡分割、轮廓分格、无框归并及识图预览生成。"""
     page_id = spec["pageId"]
-    image, orientation = load_source_image(root / spec["original"])
-    image, _ = _inference_view(image)
+    original, orientation = load_source_image(root / spec["original"])  # 旋正原图。
+    image, _ = _inference_view(original)  # 供分割与检测共享的 3 通道 BGR 推理视图。
     height, width = image.shape[:2]
     # 同页并发提交气泡分割与文字检测，让主通道推理与本页 CPU 后处理无缝重叠。
     tensor = model_input(image)
@@ -407,6 +433,7 @@ def scan_page(spec, root, runtime):
     occupied, bubble_masks = _scan_bubble_masks(
         postprocess(raw, proto, (height, width), tensor.shape[2:]),
         supports,
+        raw_records,
         (height, width),
     )
 
@@ -446,18 +473,15 @@ def scan_page(spec, root, runtime):
         sub = np.zeros((y1 - y0, x1 - x0), np.uint8)
         for pts in boxes:
             cv2.fillConvexPoly(sub, pts - [x0, y0], 255)
-        # 欧氏距离场替代大半径椭圆核膨胀，与圆形外扩等价且耗时与半径无关。
-        dist = cv2.distanceTransform(
-            (sub == 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
-        )
-        dilated = (dist <= padding + 0.5).astype(np.uint8) * 255
+        dilated = fill.dilate_circle(sub, padding)
         groups.append(("unframed", members, (x0, y0), dilated))
     detected_order = {id(record): index for index, record in enumerate(detected)}
     groups.sort(
         key=lambda group: min(detected_order[id(record)] for record in group[1])
     )
 
-    candidates = []
+    candidates = []  # 分格后的最终候选区清单。
+    preview_masks = {}  # 按 `regionId` 缓存内存紧裁气泡掩码，避免预览阶段回读磁盘。
     for index, (kind, members, origin, selection) in enumerate(groups, 1):
         group_id = f"r{index:04d}"
         direction = layout.text_direction(members)
@@ -472,46 +496,58 @@ def scan_page(spec, root, runtime):
             rid = f"{group_id}-{child}" if parts else group_id
             candidate = layout.build_candidate(rid, group_id, kind, lines)
             x, y, w, h = cv2.boundingRect(area)
+            cropped = area[y : y + h, x : x + w]
             save(
                 root / "areas" / page_id / f"{rid}.png",
-                area[y : y + h, x : x + w],
+                cropped,
                 parameters=_MASK_PNG_PARAMS,
             )
+            if kind == "bubble":
+                preview_masks[rid] = cropped
             candidates.append({**candidate, "area": [ox + x, oy + y, w, h]})
+    del image  # 4 通道透明图推理视图已用毕，提前释放再铺棋盘格生成预览。
     page = dict(
         spec, width=width, height=height, orientation=orientation, candidates=candidates
     )
-    return page, {
-        "pageId": page_id,
-        "relativePath": page["relativePath"],
-        "regionsCount": len(candidates),
-    }
+    # 零候选页跳过透明棋盘格铺底，直接输出空预览索引。
+    preview_image = _matte_checker(original) if candidates else None
+    preview_entry = annotate.build_page_preview(
+        root, page, preview_image, preview_masks
+    )
+    return (
+        page,
+        {
+            "pageId": page_id,
+            "relativePath": page["relativePath"],
+            "regionsCount": len(candidates),
+        },
+        preview_entry,
+    )
 
 
 def scan(args, runtime):
-    """整批共享检测与气泡分割会话，扫描结束后生成跨页 V4.1 识字图集与索引。"""
+    """整批共享检测与气泡分割会话，单页流水线并发完成检测与预览生成。"""
     root = Path(args["output"])
+    annotated_dir = root / annotate.ANNOTATED_DIR  # 预览与索引输出目录。
+    annotated_dir.mkdir(parents=True, exist_ok=True)
     results = _run_pages(
         args["pages"],
         lambda page: scan_page(page, root, runtime),
         max_workers=_INFERENCE_PAGE_WORKERS,
     )
-    pages = [page for page, _ in results]
+    pages = [page for page, _, _ in results]  # 按输入页序汇总的扫描元数据。
+    preview_entries = [entry for _, _, entry in results]  # 按页序汇总的预览索引条目。
     (root / "scan.json").write_text(
         json.dumps(pages, ensure_ascii=False), encoding="utf-8"
     )
-    pack_info = recognize.build_recognition_pack(
-        root,
-        pages,
-        load_image=lambda page: _inference_view(
-            load_source_image(root / page["original"], orientation=page["orientation"])[
-                0
-            ]
-        )[0],
+    (annotated_dir / "index.json").write_text(
+        json.dumps({"pages": preview_entries}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
     return {
-        "pages": [diagnostics for _, diagnostics in results],
-        **pack_info,
+        "pages": [diagnostics for _, diagnostics, _ in results],
+        "annotatedPages": sum(1 for entry in preview_entries if entry["refFile"]),
+        "sheetCount": sum(len(entry["sheetFiles"]) for entry in preview_entries),
     }
 
 
@@ -1190,7 +1226,7 @@ def _group_area(root, page, group):
 
 
 def inspect_bubble_group(args, _runtime):
-    """只标注指定气泡组，保留整页原图作为参照。"""
+    """标注指定气泡组的 OCR 行框，保留整页原图参照并返回各行 `textBoxId` 与归一化 `boxNorm`。"""
     root = Path(args["root"])
     pages = json.loads((root / "scan.json").read_text(encoding="utf-8"))
     page = next((page for page in pages if page["pageId"] == args["pageId"]), None)
@@ -1213,7 +1249,7 @@ def inspect_bubble_group(args, _runtime):
         (30, 180, 30),
         2,
     )
-    lines = []
+    lines = []  # 目标气泡组内全部 OCR 行的编号与 `0~1000` 归一化外接框。
     for candidate in group:
         for line in candidate["lines"]:
             points = np.rint(np.asarray(line["box"]) * scale).astype(np.int32)
@@ -1228,7 +1264,14 @@ def inspect_bubble_group(args, _runtime):
                 (30, 180, 30),
                 1,
             )
-            lines.append({"textBoxId": line["textBoxId"]})
+            lines.append(
+                {
+                    "textBoxId": line["textBoxId"],
+                    "boxNorm": _norm_box(
+                        cv2.boundingRect(np.asarray(line["coreBox"], np.int32)), w, h
+                    ),
+                }
+            )
     return {"preview": save(Path(args["output"]), preview), "lines": lines}
 
 
@@ -1588,8 +1631,7 @@ def _prepare_page(page, selected, *, root, output, args, runtime):
     if "readingDirection" in args:
         groups = layout.order_page_groups(
             groups,
-            page["width"],
-            page["height"],
+            inference,
             args["readingDirection"],
             page_id in args.get("spreadPageIds", ()),
         )
@@ -2269,32 +2311,48 @@ QA_MARK_STYLES = {
 }
 
 
-def _qa_preview(original, translated, qa):
-    """左侧保留原图，右侧只标出仍显示原图的区域。"""
-    height, width = original.shape[:2]
-    unchanged = translated is original
-    if original.shape[2] == 4:
-        original = _matte_checker(original)
-    if not unchanged and translated.shape[2] == 4:
-        translated = _matte_checker(translated)
-    scale = min(1, qa["maxEdge"] / max(2 * width, height))
+def _qa_preview(original, translated, qa, *, y0, y1, label):
+    """左侧保留原图，右侧标出未译/失败/极低字号区域；顶部附加高对比页眉条。"""
+    height, width = y1 - y0, original.shape[1]
+    scale = min(
+        1,
+        qa["maxEdge"] / (2 * width),
+        (qa["maxEdge"] - annotate.PAGE_BANNER_H) / height,
+    )
     size = (max(1, int(width * scale)), max(1, int(height * scale)))
-    if scale < 1:
-        original = cv2.resize(original, size, interpolation=cv2.INTER_AREA)
-        if not unchanged:
-            translated = cv2.resize(translated, size, interpolation=cv2.INTER_AREA)
-    if unchanged:
-        translated = original.copy() if qa["marks"] else original
-    marks = sorted(qa["marks"], key=lambda m: QA_MARK_STYLES[m["level"]][0])
+
+    def preview_slice(image):
+        """先切段再铺透明底和缩放，避免为整张条漫分配临时图。"""
+        part = _matte_checker(image[y0:y1])
+        return (
+            cv2.resize(part, size, interpolation=cv2.INTER_AREA) if scale < 1 else part
+        )
+
+    left = preview_slice(original)
+    right = left if translated is original else preview_slice(translated)
+    concat = np.concatenate((left, right), axis=1)
+    seg_trans = concat[
+        :, size[0] :
+    ]  # 只在拼图右半绘制，避免标记写回相邻切段共用的像素。
+    # 仅保留与当前纵向切段有交集的标记框，并将纵坐标平移到切段局部空间。
+    visible_marks = []
+    for mark in qa["marks"]:
+        mx, my, mw, mh = mark["box"]
+        by0 = max(y0, my)
+        by1 = min(y1, my + mh)
+        if by1 <= by0:
+            continue
+        visible_marks.append({**mark, "box": [mx, by0 - y0, mw, by1 - by0]})
+    marks = sorted(visible_marks, key=lambda m: QA_MARK_STYLES[m["level"]][0])
     for mark in marks:
         _, color, thickness, font_scale = QA_MARK_STYLES[mark["level"]]
         x, y, w, h = mark["box"]
         start = (round(x * scale), round(y * scale))
         end = (round((x + w - 1) * scale), round((y + h - 1) * scale))
-        cv2.rectangle(translated, start, end, color, thickness, cv2.LINE_AA)
+        cv2.rectangle(seg_trans, start, end, color, thickness, cv2.LINE_AA)
         # 重分格编号含哈希，按实际字宽避开右缘。框顶空间不足时把标签放在框内。
-        label = mark["regionId"]
-        (label_width, label_height), baseline = cv2.getTextSize(label, 0, font_scale, 1)
+        tag = mark["regionId"]
+        (label_width, label_height), baseline = cv2.getTextSize(tag, 0, font_scale, 1)
         lx = max(0, min(start[0], size[0] - label_width))
         ly = (
             start[1] - baseline
@@ -2302,9 +2360,9 @@ def _qa_preview(original, translated, qa):
             else start[1] + label_height
         )
         _draw_outlined_text(
-            translated, label, (lx, min(ly, size[1] - baseline)), font_scale, color
+            seg_trans, tag, (lx, min(ly, size[1] - baseline)), font_scale, color
         )
-    return np.concatenate((original, translated), axis=1)
+    return annotate.add_top_banner(concat, label)
 
 
 def _save_output_image(file, image):
@@ -2378,12 +2436,20 @@ def _write_text_output(root, job, sheets):
             if qa is not None and output.suffix.lower() not in (".png", ".bmp"):
                 translated, _ = load_source_image(output)
     if qa is not None:
-        save(
-            qa["path"],
-            _qa_preview(original, translated, qa),
-            ".webp",
-            [cv2.IMWRITE_WEBP_QUALITY, QA_WEBP_QUALITY],
-        )
+        for seg in qa["segments"]:
+            save(
+                seg["path"],
+                _qa_preview(
+                    original,
+                    translated,
+                    qa,
+                    y0=seg["y0"],
+                    y1=seg["y1"],
+                    label=seg["label"],
+                ),
+                ".webp",
+                [cv2.IMWRITE_WEBP_QUALITY, QA_WEBP_QUALITY],
+            )
 
 
 def _preload_sheets(pages):

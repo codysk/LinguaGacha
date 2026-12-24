@@ -1,135 +1,72 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CLIUsageError, parse_cli_args } from "./cli-parser";
 
-const INPUT_ARGV = ["translate", "--input", "script-a.txt", "--output-dir", "out"] as const;
-const VALID_ARGV = [...INPUT_ARGV, "--target-language", "zh-hant"] as const;
-
 describe("parse_cli_args", () => {
-  it("帮助无需必填参数，省略源语言时关闭预过滤", () => {
-    expect(parse_cli_args([])).toEqual({ kind: "help" });
-    expect(parse_cli_args(["translate", "--help"])).toEqual({ kind: "help", command: "translate" });
-    expect(parse_cli_args([...VALID_ARGV])).toMatchObject({ command: { sourceLanguage: "ALL" } });
-  });
-
-  it("保留输入顺序与外部资源路径，归一化显式语言码", () => {
-    expect(
-      parse_cli_args([
-        ...VALID_ARGV,
-        "--source-language",
-        "ja",
-        "--input",
-        "script-b.txt",
-        "--prompt",
-        "prompt.txt",
-        "--glossary",
-        "glossary.json",
-        "--pre-replacement",
-        "pre.xlsx",
-        "--post-replacement",
-        "post.json",
-        "--text-preserve",
-        "preserve.xlsx",
-      ]),
-    ).toEqual({
-      kind: "command",
-      command: {
-        command: "translate",
-        inputPaths: ["script-a.txt", "script-b.txt"],
-        outputDir: "out",
-        sourceLanguage: "JA",
-        targetLanguage: "ZH-HANT",
-        resources: {
-          promptPath: "prompt.txt",
-          glossaryPath: "glossary.json",
-          preReplacementPath: "pre.xlsx",
-          postReplacementPath: "post.json",
-          textPreservePath: "preserve.xlsx",
-        },
-      },
+  it("`translate` 默认交付到输入的父目录", () => {
+    expect(parse_cli_args(["translate", "--input", "./books/manga", "-t", "zh-hant"])).toEqual({
+      command: "translate",
+      inputPath: path.resolve("books/manga"),
+      outputDir: path.resolve("books"),
+      targetLanguage: "ZH-HANT",
+      configPath: null,
     });
   });
 
+  it("`run` 保留提示词原文和路径中的等号，省略输出目录时使用当前目录", () => {
+    expect(
+      parse_cli_args([
+        "run",
+        "-p=- 仅提取术语",
+        "--target-language",
+        "zh",
+        "-o",
+        "./out",
+        "-c=./ci=config.json",
+      ]),
+    ).toEqual({
+      command: "run",
+      prompt: "- 仅提取术语",
+      outputDir: path.resolve("out"),
+      targetLanguage: "ZH",
+      configPath: path.resolve("ci=config.json"),
+    });
+
+    const prompt = "  分析项目\n保留换行  ";
+    expect(parse_cli_args(["run", "--prompt", prompt, "-t", "EN"])).toMatchObject({
+      command: "run",
+      prompt,
+      outputDir: process.cwd(),
+    });
+  });
+
+  it("子命令帮助无需传入任务参数", () => {
+    expect(parse_cli_args(["translate", "-h"])).toEqual({ command: "help" });
+    expect(parse_cli_args(["run", "--help"])).toEqual({ command: "help" });
+  });
+
   it.each([
-    ["缺少必填参数", ["translate"]],
-    ["非法目标语言", [...INPUT_ARGV, "--target-language", "ALL"]],
-    ["非法源语言", [...VALID_ARGV, "--source-language", "ZH-HANT"]],
-    ["选项缺少值", ["translate", "--input", "--output-dir"]],
-    ["未知选项", [...VALID_ARGV, "--bad", "x"]],
-    ["错误提示词格式", [...VALID_ARGV, "--prompt", "prompt.md"]],
-    ["错误规则格式", [...VALID_ARGV, "--text-preserve", "rules.csv"]],
-    ["未知命令", ["create"]],
-  ] as const)("拒绝%s并返回 usage 退出码 2", (_name, argv) => {
-    expect(() => parse_cli_args([...argv])).toThrowError(
-      expect.objectContaining({ exitCode: 2 }) as CLIUsageError,
-    );
+    ["未知子命令", ["unknown", "-p", "hi", "-t", "ZH"]],
+    ["`translate` 缺少 `-i`", ["translate", "-t", "ZH"]],
+    ["额外位置参数", ["translate", "-i", "a", "-t", "ZH", "b"]],
+    ["`translate` 传入 `-s`", ["translate", "-i", "a", "-s", "JA", "-t", "ZH"]],
+    ["`translate` 传入 `-p`", ["translate", "-i", "a", "-p", "hi", "-t", "ZH"]],
+    ["`run` 缺少 `-p`", ["run", "-t", "ZH"]],
+    ["`run` 传入 `-i`", ["run", "-i", "a", "-p", "hi", "-t", "ZH"]],
+    ["`run` 的空白提示词", ["run", "-p", "   ", "-t", "ZH"]],
+    ["缺少目标语言", ["translate", "-i", "a"]],
+    ["目标语言为 `ALL`", ["run", "-p", "hi", "-t", "ALL"]],
+    ["选项缺值", ["translate", "-i", "a", "-t", "ZH", "-o"]],
+    ["空配置路径", ["translate", "-i", "a", "-t", "ZH", "--config="]],
+  ] as const)("拒绝%s", (_name, args) => {
+    expect(() => parse_cli_args(args)).toThrow(CLIUsageError);
   });
 });
 
 describe("acp 命令", () => {
-  it("不接受业务参数并提供独立帮助", () => {
-    expect(parse_cli_args(["acp"])).toEqual({ kind: "command", command: { command: "acp" } });
-    expect(parse_cli_args(["acp", "--help"])).toEqual({ kind: "help", command: "acp" });
-    expect(() => parse_cli_args(["acp", "--input", "book"])).toThrowError(
-      expect.objectContaining({ exitCode: 2 }) as CLIUsageError,
-    );
-  });
-});
-
-describe("agent 命令", () => {
-  const INPUT_ARGV = ["agent", "--input", "book", "--output-dir", "out"] as const;
-
-  it("语言与指令可选，省略时沿用 GUI 新建工程的默认语言", () => {
-    expect(parse_cli_args([...INPUT_ARGV])).toEqual({
-      kind: "command",
-      command: {
-        command: "agent",
-        inputPaths: ["book"],
-        outputDir: "out",
-        sourceLanguage: "ALL",
-        targetLanguage: "ZH",
-        promptPath: null,
-      },
-    });
-    expect(parse_cli_args(["agent", "--help"])).toEqual({ kind: "help", command: "agent" });
-  });
-
-  it("保留多个本机路径的顺序，归一化显式语言码并接受 .txt 指令", () => {
-    expect(
-      parse_cli_args([
-        ...INPUT_ARGV,
-        "--input",
-        "extra.image",
-        "--source-language",
-        "ja",
-        "--target-language",
-        "en",
-        "--prompt",
-        "request.txt",
-      ]),
-    ).toEqual({
-      kind: "command",
-      command: {
-        command: "agent",
-        inputPaths: ["book", "extra.image"],
-        outputDir: "out",
-        sourceLanguage: "JA",
-        targetLanguage: "EN",
-        promptPath: "request.txt",
-      },
-    });
-  });
-
-  it.each([
-    ["缺少输入", ["agent", "--output-dir", "out"]],
-    ["缺少输出目录", ["agent", "--input", "book"]],
-    ["非法目标语言", [...INPUT_ARGV, "--target-language", "ALL"]],
-    ["非法源语言", [...INPUT_ARGV, "--source-language", "QQ"]],
-    ["错误指令格式", [...INPUT_ARGV, "--prompt", "request.md"]],
-    ["不接受翻译任务专属规则", [...INPUT_ARGV, "--glossary", "g.json"]],
-    ["未知选项", [...INPUT_ARGV, "--bad", "x"]],
-  ] as const)("拒绝%s并返回 usage 退出码 2", (_name, argv) => {
-    expect(() => parse_cli_args([...argv])).toThrowError(
-      expect.objectContaining({ exitCode: 2 }) as CLIUsageError,
-    );
+  it("不接受业务参数并提供帮助", () => {
+    expect(parse_cli_args(["acp"])).toEqual({ command: "acp" });
+    expect(parse_cli_args(["acp", "--help"])).toEqual({ command: "help" });
+    expect(() => parse_cli_args(["acp", "--input", "book"])).toThrow(CLIUsageError);
   });
 });

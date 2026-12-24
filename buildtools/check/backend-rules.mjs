@@ -123,16 +123,16 @@ function create_backend_api_dependency_rule() {
   };
 }
 
-/** CLI 只能经共享 Agent 组合根触达 Agent，其余入口不得到达 Agent、API 或底层存储实现。 */
+/** CLI 的运行依赖不能引入公开 HTTP API、GUI 或前端。存储与缓存只允许经后端服务间接使用。 */
 function create_cli_dependency_rule() {
   return {
     name: "CLI 后端依赖边界",
     check: (context) => {
       const errors = [];
-      const api_root = path.join(context.project_root, "src", "backend", "api");
       const forbidden_runtime_roots = [
-        path.join(context.project_root, "src", "backend", "agent"),
-        api_root,
+        path.join(context.project_root, "src", "backend", "api"),
+        path.join(context.project_root, "src", "gui"),
+        path.join(context.project_root, "src", "frontend"),
       ];
       const forbidden_direct_roots = [
         path.join(context.project_root, "src", "backend", "cache"),
@@ -141,10 +141,6 @@ function create_cli_dependency_rule() {
       const forbidden_files = [
         path.join(context.project_root, "src", "backend", "project", "project-write-store"),
       ];
-      const agent_entries = new Set([
-        path.join(context.project_root, "src", "backend", "bootstrap", "agent-runtime-host"),
-        path.join(context.project_root, "src", "backend", "bootstrap", "acp-agent-runtime-host"),
-      ]);
       const source_by_module_path = index_source_module_paths(context.files);
       const cli_files = context.files.filter(is_cli_production_source);
       for (const file_path of cli_files) {
@@ -160,7 +156,7 @@ function create_cli_dependency_rule() {
           }
           errors.push({
             line: import_entry.line,
-            message: "CLI 只能消费共享业务服务，不得依赖 Agent、API、存储或缓存实现",
+            message: "CLI 只能消费共享业务与组合根，不得直接依赖存储或缓存实现",
             relative_path,
           });
         }
@@ -171,11 +167,6 @@ function create_cli_dependency_rule() {
           source_by_module_path,
           forbidden_runtime_roots,
           visited,
-          {
-            agent_entries,
-            agent_root: path.join(context.project_root, "src", "backend", "agent"),
-            api_root,
-          },
         );
         for (const forbidden of reachable_forbidden) {
           errors.push({
@@ -189,35 +180,21 @@ function create_cli_dependency_rule() {
   };
 }
 
-/**
- * 沿仓库内相对 import 递归查找 CLI 可达的受限运行时目录。
- * 进入 `agent_entry` 后放行其内侧的 Agent 实现；API 适配层在任何路径上都不放行。
- */
+/** 沿仓库内相对 import 递归查找 CLI 可达的受限运行时目录。 */
 function collect_reachable_forbidden_imports(
   file_path,
   context,
   source_by_module_path,
   forbidden_roots,
   visited,
-  exemptions,
-  agent_allowed = false,
 ) {
-  // 已放行与未放行是两条不同的到达路径，同一文件在两种状态下都要各查一次。
-  const visit_key = `${agent_allowed ? "a" : "f"}:${file_path}`;
-  if (visited.has(visit_key)) return new Set();
-  visited.add(visit_key);
+  if (visited.has(file_path)) return new Set();
+  visited.add(file_path);
   const result = new Set();
   for (const import_entry of context.read_imports(file_path)) {
     const target = context.resolve_import(file_path, import_entry.specifier);
     if (target === null) continue;
-    const is_agent_root = exemptions !== undefined && is_path_inside(target, exemptions.agent_root);
-    const enters_agent_entry = exemptions !== undefined && exemptions.agent_entries.has(target);
-    if (
-      forbidden_roots.some((root) => is_path_inside(target, root)) &&
-      // 只有经共享 Agent 组合根进入时放行 Agent 实现，API 适配层在任何路径上都禁止。
-      !(agent_allowed && is_agent_root) &&
-      !enters_agent_entry
-    ) {
+    if (forbidden_roots.some((root) => is_path_inside(target, root))) {
       result.add(target);
       continue;
     }
@@ -229,8 +206,6 @@ function collect_reachable_forbidden_imports(
       source_by_module_path,
       forbidden_roots,
       visited,
-      exemptions,
-      agent_allowed || enters_agent_entry,
     )) {
       result.add(forbidden);
     }
@@ -434,11 +409,10 @@ function create_native_fs_boundary_rule() {
           if (!["node:fs", "node:fs/promises"].includes(import_entry.specifier)) {
             continue;
           }
-          // 独立工作区进程直接使用 Node IO，宿主通过 NativeFs 处理 ASAR 和平台差异。
+          // 独立工作区引导直接使用 Node IO，其余后端与 SDK 统一经 NativeFs 处理 ASAR 和平台差异。
           if (
             relative_path === NATIVE_FS_RELATIVE_PATH ||
-            relative_path === AGENT_RUNTIME_BOOTSTRAP_PATH ||
-            relative_path === "src/backend/agent/node/prepare.ts"
+            relative_path === AGENT_RUNTIME_BOOTSTRAP_PATH
           ) {
             continue;
           }

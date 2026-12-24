@@ -1,6 +1,7 @@
 import type { LocaleKey, TextResolver } from "./i18n";
 import { format_agent_reference } from "./agent-reference";
 
+/** 预置指令追加到 Agent 草稿末尾。选区相对请求正文，由编辑器顺移。 */
 export type AgentInputRequest = Readonly<{
   text: string;
   selection?: Readonly<{ from: number; to: number }>;
@@ -53,7 +54,7 @@ export function format_agent_translation_text(
     .text;
 }
 
-/** 拖入素材和侧栏新建共用翻译指令，路径为空时交给编辑器选中占位行。 */
+/** 拖入素材、侧栏新建与 CLI 无人值守共用翻译指令，路径为空时交给编辑器选中占位行。 */
 export function format_agent_translation_request(
   t: TextResolver,
   paths: readonly string[],
