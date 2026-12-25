@@ -60,7 +60,9 @@ acp - 以 stdio 提供 ACP v1 Agent 服务端 | Serve ACP v1 Agent over stdio:
 
   说明 | Notes:
     通过标准输入输出与外部 ACP 客户端交互，进程不向 stdout 写入非协议文本。
+    Linux 无显示会话须在 --cli 前附加 --ozone-platform=headless。
     Communicates with an external ACP client over stdio; stdout is reserved for ACP messages.
+    On headless Linux without a display session, pass --ozone-platform=headless before --cli.
 
 全局选项 | Global options:
   -h, --help             查看帮助 | Show help
