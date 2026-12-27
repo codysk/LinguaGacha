@@ -115,7 +115,7 @@ LinguaGacha 主代理及其并行子代理每次执行 `workspace_run` 脚本前
 - `toolCall.name` 为 `"workspace_run"`，`toolCall.kind` 为 `"execute"`，`toolCall.rawInput` 包含 `{ script, timeout_ms }`。
 - 可选 `options`：`allow_once`（`kind: "allow_once"`）与 `reject_once`（`kind: "reject_once"`）。
 - 返回格式：`{ outcome: { outcome: "selected", optionId: "allow_once" } }` 或 `"reject_once"`。
-- **并发与子代理说明**：漫画视觉 QA、PDF 并行翻译等流程会同时运行多个 `subagent`，服务端可能**并发**发出多条 `session/request_permission`，且子代理脚本的 `toolCallId` 属于子会话（未必先出现过主会话 `tool_call` 通知）。客户端须按 JSON-RPC 请求 `id` 独立并发响应，切勿假设同一时刻仅有一条在途权限请求或因未见过 `toolCallId` 而拒签。
+- **并发与子代理说明**：漫画视觉 QA、PDF 并行翻译以及并行术语提取/译文审校等流程会同时运行多个 `subagent`，服务端可能**并发**发出多条 `session/request_permission`，且子代理脚本的 `toolCallId` 属于子会话（未必先出现过主会话 `tool_call` 通知）。客户端须按 JSON-RPC 请求 `id` 独立并发响应，切勿假设同一时刻仅有一条在途权限请求或因未见过 `toolCallId` 而拒签。
 
 > [!WARNING]
 > 漫画/图片、PDF、音视频与多数游戏引擎流程高度依赖 `workspace_run`，忽略或拒绝该请求会导致任务阻塞或失败。同时注意：`workspace_run` 以当前系统账户直接执行，**无操作系统沙箱**，客户端应审查 `rawInput.script` 或仅在受信任的本机环境放行。

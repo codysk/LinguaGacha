@@ -10,10 +10,10 @@ import { AGENT_WORKSPACE_RUNTIME_POLICY } from "../workspace/runtime/policy";
 import { create_agent_workspace_run_tool } from "./workspace-run";
 
 describe("workspace_run", () => {
-  it("模型可见的来源识别声明与真实契约双向兼容", () => {
+  it("模型可见的工程接口与真实契约双向兼容", () => {
     const tool = create_agent_workspace_run_tool({
       run: async () => ({ images: [], execution: workspace_execution() }),
-      refresh_skills: async () => {},
+      refresh_skills: async () => undefined,
     });
     const project = [...tool.description.matchAll(/```ts\n([\s\S]*?)\n```/gu)].find((m) =>
       m[1]!.includes("ProjectSourceInspection"),
@@ -21,11 +21,14 @@ describe("workspace_run", () => {
     check_typescript([
       `import type { SourceInspection } from ${JSON.stringify(path.resolve("src/shared/project-file-changes.ts").replaceAll("\\", "/"))};
       import type { queryItemContexts } from ${JSON.stringify(path.resolve("src/backend/agent/project/item-contexts.ts").replaceAll("\\", "/"))};
+      import type { inspectItemLayout } from ${JSON.stringify(path.resolve("src/backend/agent/project/item-layout.ts").replaceAll("\\", "/"))};
       ${project.replace("declare module '@lg/project'", "declare namespace Project")}
       const inspections: SourceInspection[] = await Project.inspectSources(['input']);
       const described: Project.SourceInspection[] = inspections;
       const realQuery: typeof queryItemContexts = Project.queryItemContexts;
-      const describedQuery: typeof Project.queryItemContexts = realQuery;`,
+      const describedQuery: typeof Project.queryItemContexts = realQuery;
+      const realLayout: typeof inspectItemLayout = Project.inspectItemLayout;
+      const describedLayout: typeof Project.inspectItemLayout = realLayout;`,
     ]);
 
     // 受限子代理模式：验证嵌入的 `@lg/project` 与 `ws` 声明可编译且已移除写回与状态接口。
@@ -43,6 +46,7 @@ describe("workspace_run", () => {
       ${restricted_ws}
       const workDir: string = ws.workDirectory;
       void workDir;
+      await RestrictedProject.inspectItemLayout([]);
       // @ts-expect-error 受限模式不暴露暂存生成接口。
       RestrictedProject.generateFiles;
       // @ts-expect-error 受限模式不暴露工程变更写入接口。
@@ -66,7 +70,8 @@ describe("workspace_run", () => {
         images.push(image("work/a.webp", "YWJj"), image("work/b.webp", "ZGVm"));
       return { execution: workspace_execution(), images };
     });
-    const tool = create_agent_workspace_run_tool({ run, refresh_skills: async () => {} });
+    const refresh_skills = vi.fn(async (): Promise<string | undefined> => undefined);
+    const tool = create_agent_workspace_run_tool({ run, refresh_skills });
 
     const img_res = await tool.execute({ script: "1;" }, ...agent_tool_call("image"));
     expect(img_res.output).toContainEqual({
@@ -80,12 +85,14 @@ describe("workspace_run", () => {
     });
     expect(JSON.stringify(img_res.details)).not.toContain("aW1hZ2U=");
 
+    refresh_skills.mockResolvedValueOnce("目录");
     const multi_res = await tool.execute({ script: "1;" }, ...agent_tool_call("multi-image"));
     expect(multi_res.output?.slice(1)).toEqual([
       { type: "text", text: "[Image 1/2: work/a.webp]" },
       { type: "image", mimeType: "image/webp", data: "YWJj" },
       { type: "text", text: "[Image 2/2: work/b.webp]" },
       { type: "image", mimeType: "image/webp", data: "ZGVm" },
+      { type: "text", text: "目录" },
     ]);
     await tool.execute({ script: "2;", timeout_seconds: 900 }, ...agent_tool_call("explicit"));
     expect(run.mock.calls[0]![0]).toMatchObject({
@@ -125,7 +132,7 @@ describe("workspace_run", () => {
   it("脚本成功或失败均刷新技能，单边与双边失败保留主回执与原始原因", async () => {
     const script_err = new AgentToolError({ code: "script_failed", scriptPath: "work/run.mjs" });
     const refresh_err = new Error("刷新失败");
-    const refresh_skills = vi.fn(async () => {});
+    const refresh_skills = vi.fn(async () => undefined);
 
     const failed = create_agent_workspace_run_tool({
       run: async () => {

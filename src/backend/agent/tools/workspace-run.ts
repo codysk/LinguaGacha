@@ -50,7 +50,7 @@ export function create_agent_workspace_run_tool(
     ) => Promise<boolean>;
   } & (
     | { restricted: true; refresh_skills?: never }
-    | { restricted?: false; refresh_skills: () => Promise<unknown> }
+    | { restricted?: false; refresh_skills: () => Promise<string | undefined> }
   ),
 ): ToolRegistration {
   const restricted = options.restricted === true;
@@ -99,8 +99,8 @@ export function create_agent_workspace_run_tool(
       "|`@lg/uv`|随附 uv，管理共享 Python 工程与运行 Python 程序|",
       "|`@lg/npm`|随附 npm，管理共享 npm 工程与调用包 CLI|",
       restricted
-        ? "|`@lg/project`|来源识别、条目邻近语境与交付目录计算|"
-        : "|`@lg/project`|来源识别、条目邻近语境、原生产物暂存生成与交付目录计算|",
+        ? "|`@lg/project`|来源识别、条目结构概览、条目邻近语境与交付目录计算|"
+        : "|`@lg/project`|来源识别、条目结构概览、条目邻近语境、原生产物暂存生成与交付目录计算|",
       "|`@lg/utils/downloader`|`download({ target_path, urls, sha256?, on_progress? })` 镜像测速、断点续传与摘要校验下载|",
       "|`@lg/utils/fs`|`rename(source, destination, options?)` / `remove(target, options?)` 异步重命名与删除，支持 Windows 占用重试和长路径。发布新产物时给 `rename` 传 `{ overwrite: false }` 防止脚本间同名覆盖|",
       "|`@lg/utils/literal-matcher`|`compileLiteralPatterns` / `normalizeLiteralText` 多字面量批量匹配|",
@@ -174,9 +174,10 @@ export function create_agent_workspace_run_tool(
           (error: unknown) => ({ ok: false as const, error }),
         );
       // 主会话脚本失败也可能已写入技能；子代理受限模式不允许改技能，跳过刷新。
+      let skills: string | undefined;
       if (options.refresh_skills !== undefined) {
         try {
-          await options.refresh_skills();
+          skills = await options.refresh_skills();
         } catch (error) {
           if (outcome.ok) throw new Error("Agent skill refresh failed.", { cause: error });
           throw new AggregateError(
@@ -188,9 +189,10 @@ export function create_agent_workspace_run_tool(
       }
       if (!outcome.ok) throw outcome.error;
       const { execution, images } = outcome.value;
-      // 结构化回执只保存路径和尺寸，图片字节仅随模型输入交付。
-      if (images.length === 0) return agent_tool_result(execution);
-      const result = agent_tool_result({ ...execution, images: summarize_images(images) });
+      // 目录只追加到模型正文，保留首段 JSON 与工具卡片的结构化执行结果。
+      const result = agent_tool_result(
+        images.length ? { ...execution, images: summarize_images(images) } : execution,
+      );
       const output: (TextContent | ImageContent)[] = [...result.output];
       for (const [index, { path, image }] of images.entries()) {
         // 多图按脚本输出顺序逐张标明路径，避免模型把相邻页面的说明配错。
@@ -199,6 +201,7 @@ export function create_agent_workspace_run_tool(
         }
         output.push({ type: "image", mimeType: image.mimeType, data: image.data });
       }
+      if (skills !== undefined) output.push({ type: "text", text: skills });
       return { ...result, output };
     },
   });
