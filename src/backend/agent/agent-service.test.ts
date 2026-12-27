@@ -93,7 +93,8 @@ const skill_test_fixture = (() => {
 const agent_resource_fixture = vi.hoisted(() => ({
   system_prompt: "system-prompt-fixture",
   system_prompt_loader: vi.fn(
-    () => "system-prompt-fixture\n\n{{agent_personality}}\n\nfixed-after-personality-fixture",
+    () =>
+      "system-prompt-fixture\n\n{{agent_personality}}\n\nfixed-after-personality-fixture\n\n{{agent_instruction}}",
   ),
 }));
 const agent_model_registrar = vi.hoisted(() => vi.fn());
@@ -640,8 +641,9 @@ describe("AgentService", () => {
     expect(fake_state.prompts).toEqual(["输入", "执行工具", "重开"]);
   });
 
-  it("回合发布递增 revision、稳定 system prompt 与动态角色，原样传递图片/批注/技能引用", async () => {
-    const { service, publish, set_personality, set_search_model } = await create_service();
+  it("回合发布递增 revision、稳定 system prompt 与动态角色/指令，原样传递图片/批注/技能引用", async () => {
+    const { service, publish, set_personality, set_instruction, set_search_model } =
+      await create_service();
     const snap = service.get_snapshot();
     snap.skills[0]!.displayDescriptions["en-US"] = "污染";
     expect(service.get_snapshot().skills).toEqual(skill_test_fixture.snapshots);
@@ -681,7 +683,19 @@ describe("AgentService", () => {
       expect(fake_state.system_prompts.at(-1)).toContain(
         `system-prompt-fixture\n\n${body}\n\nfixed-after-personality-fixture`,
       );
+      expect(fake_state.system_prompts.at(-1)).not.toContain("# 自定义指令");
     }
+
+    set_instruction("禁止自动创建 lg-* 技能");
+    await service.send_message({ text: "带自定义指令" });
+    await wait_for_idle(service);
+    expect(fake_state.system_prompts.at(-1)).toContain(
+      "fixed-after-personality-fixture\n\n# 自定义指令\n\n禁止自动创建 lg-* 技能",
+    );
+    set_instruction("  ");
+    await service.send_message({ text: "清空自定义指令" });
+    await wait_for_idle(service);
+    expect(fake_state.system_prompts.at(-1)).not.toContain("# 自定义指令");
 
     // 会话中途配置有效搜索模型后，下一轮动态提示段热切换为可用态。
     set_search_model("exa", "exa-key");
@@ -1729,11 +1743,51 @@ describe("AgentService", () => {
     }
   });
 
+  it.each([
+    { concurrency_limit: 2, expected: 2 },
+    { concurrency_limit: 8, expected: AGENT_SUBAGENT_MAX_CONCURRENCY },
+  ])(
+    "子代理并发槽数遵循模型并发设置 $concurrency_limit 并受角色池上限约束",
+    async ({ concurrency_limit, expected }) => {
+      const { service, workspace } = await create_service({ concurrency_limit });
+      const prompts = Array.from(
+        { length: AGENT_SUBAGENT_MAX_CONCURRENCY + 1 },
+        (_, i) => "任务" + i,
+      );
+      const gate = Promise.withResolvers<string>(); // 挂起首波建目录，校验实际启动的并发槽数
+      const mkdir = workspace.ensure_subagent_directory;
+      mkdir.mockImplementation(() => gate.promise);
+      fake_state.respond = (context) => {
+        const task = read_last_user_text(context);
+        if (task !== "派发") return fauxAssistantMessage(task);
+        if (context.messages.some((m) => m.role === "toolResult"))
+          return fauxAssistantMessage("汇总");
+        return fauxAssistantMessage(fauxToolCall("subagent", { prompts }), {
+          stopReason: "toolUse",
+        });
+      };
+      await service.send_message({ text: "派发" });
+      try {
+        await vi.waitFor(() => expect(mkdir).toHaveBeenCalledTimes(expected));
+      } finally {
+        gate.resolve("/virtual/ws");
+      }
+      await wait_for_idle(service);
+      const result = fake_state.model_contexts.at(-1)!.find((m) => m.role === "toolResult")!;
+      const { results } = JSON.parse(result.content.find((p) => p.type === "text")!.text) as {
+        results: { agent: string }[];
+      };
+      expect(results).toMatchObject(prompts.map((text) => ({ status: "completed", result: text })));
+      expect(new Set(results.map((item) => item.agent)).size).toBe(expected);
+    },
+  );
+
   /** 在内存数据库中打开真实会话，工作区、供应商和批量任务由用例控制。 */
   async function create_service({
     acp,
     batch_translation,
     batch_requests,
+    concurrency_limit = 0,
     prepare = async (data) => ({
       data: Buffer.from(data).toString("base64"),
       mimeType: "image/webp",
@@ -1747,6 +1801,7 @@ describe("AgentService", () => {
     acp?: AcpService;
     batch_requests?: Parameters<typeof AgentService.open>[0]["batchRequests"];
     batch_translation?: Parameters<typeof AgentService.open>[0]["batchTranslation"];
+    concurrency_limit?: number;
     prepare?: Parameters<typeof AgentService.open>[0]["images"]["prepare"];
     catalog?: PiModelCatalogReader;
     additional_tools?: Parameters<typeof AgentService.open>[0]["additionalTools"];
@@ -1757,12 +1812,14 @@ describe("AgentService", () => {
     let batch_model_id: string | null = null;
     let media_model_id: string | null = null;
     let personality: string | null = null;
+    let instruction: string | null = null;
     let search_selection: string | null = null;
     let search_models: Array<{ id: string; api_key: string }> = [];
     const settings = {
       read_setting: () => ({
         app_language: "ZH" as const,
         agent_personality: personality,
+        agent_instruction: instruction,
         model_selection: {
           agent: agent_model_id,
           agent_batch_translation: batch_model_id,
@@ -1799,7 +1856,11 @@ describe("AgentService", () => {
                 id: "active",
                 thinking: { level: "OFF" },
                 model_id: "test-model",
-                threshold: { input_token_limit: 4096, output_token_limit: 1024 },
+                threshold: {
+                  input_token_limit: 4096,
+                  output_token_limit: 1024,
+                  concurrency_limit,
+                },
               },
             ],
           },
@@ -1931,7 +1992,7 @@ describe("AgentService", () => {
       skills,
       catalog,
       providers,
-      images: { prepare, prepare_jpeg: vi.fn() },
+      images: { prepare, prepare_content: vi.fn() },
       batchTranslation: batch_translation ?? {
         run_under_agent: async () => ({ status: "done", run_id: "tr", progress: null }),
       },
@@ -1971,6 +2032,9 @@ describe("AgentService", () => {
       },
       set_personality: (value: string | null) => {
         personality = value;
+      },
+      set_instruction: (value: string | null) => {
+        instruction = value;
       },
       set_search_model: (id: string | null, api_key = "") => {
         search_selection = id;

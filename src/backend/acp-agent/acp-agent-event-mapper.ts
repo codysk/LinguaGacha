@@ -651,6 +651,14 @@ function apply_change(snapshot: AgentChatSnapshot, change: AgentChatChange): voi
     case "run_output":
       snapshot.runOutput = structuredClone(change.runOutput);
       return;
+    case "subagents":
+      snapshot.subagents = structuredClone(change.subagents);
+      return;
+    case "subagent_entry_upsert":
+    case "subagent_entries_replace":
+    case "subagent_metrics":
+      // 子会话内部明细暂不单独投影为 ACP 主时间线，主会话的 1:N 委派条目已由 entry_upsert 覆盖。
+      return;
     case "completed_round":
       snapshot.completedRound = structuredClone(change.completedRound);
       return;

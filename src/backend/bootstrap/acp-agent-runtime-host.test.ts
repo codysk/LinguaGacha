@@ -16,6 +16,7 @@ import {
   fauxText,
   fauxThinking,
   fauxToolCall,
+  getCurrentSystemPrompt,
   type FauxResponseStep,
   type Model,
   type ProviderStreams,
@@ -36,12 +37,13 @@ import { create_acp_agent_app } from "../acp-agent/acp-agent-server";
 import { AgentRuntimeHost } from "./agent-runtime-host";
 import { BackendResources, collect_failure } from "./backend-resources";
 
-type Scenario = "full_flow" | "followup" | "pending_cancel" | "question_timeout";
+type Scenario = "full_flow" | "followup" | "pending_cancel" | "question_timeout" | "subagent_flow";
 
 const faux_state = vi.hoisted(() => ({
   scenario: "full_flow" as Scenario,
   step: 0,
   prompts: [] as string[],
+  system_prompts: [] as string[],
   tool_results: [] as Array<{ toolName: string; isError: boolean; text: string }>,
   pending_entered: null as (() => void) | null,
   release_pending: null as (() => void) | null,
@@ -129,6 +131,8 @@ function create_faux_stream(
   context: TranscriptContext,
   options: StreamOptions | undefined,
 ) {
+  const system_prompt = getCurrentSystemPrompt(context.messages) ?? "";
+  faux_state.system_prompts.push(system_prompt);
   const last_user = context.messages.findLast((m) => m.role === "user");
   if (last_user && typeof last_user.content !== "string") {
     const text = last_user.content
@@ -151,11 +155,43 @@ function create_faux_stream(
   }
 
   const faux = createFauxCore({ api: model.api, provider: model.provider });
-  faux.setResponses([build_scenario_step()]);
+  faux.setResponses([build_scenario_step(context, system_prompt)]);
   return faux.streamSimple(model, context, options);
 }
 
-function build_scenario_step(): FauxResponseStep {
+function build_scenario_step(
+  context: TranscriptContext,
+  system_prompt: string,
+): FauxResponseStep {
+  if (faux_state.scenario === "subagent_flow") {
+    const is_main = system_prompt.includes("Test system prompt.");
+    const has_tool_result = context.messages.some((message) => message.role === "toolResult");
+    if (is_main) {
+      if (!has_tool_result) {
+        return fauxAssistantMessage(
+          fauxToolCall(
+            "subagent",
+            { prompts: ["核验第 1 页", "核验第 2 页"] },
+            { id: "call-subagent-batch" },
+          ),
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("全册子代理复核已完成。");
+    }
+    if (!has_tool_result) {
+      const sub_index = ++faux_state.step;
+      return fauxAssistantMessage(
+        fauxToolCall(
+          "workspace_run",
+          { script: `verifyPage(${sub_index});` },
+          { id: `call-sub-run-${sub_index}` },
+        ),
+        { stopReason: "toolUse" },
+      );
+    }
+    return fauxAssistantMessage("单页核验通过。");
+  }
   const step = faux_state.step++;
   if (faux_state.scenario === "full_flow") {
     if (step === 0) {
@@ -244,7 +280,7 @@ function create_host_options(app_root: string) {
   fs.writeFileSync(path.join(app_root, "version.txt"), "1.2.3");
   fs.writeFileSync(
     paths.get_agent_system_prompt_path(),
-    "Test system prompt.\n{{agent_personality}}",
+    "Test system prompt.\n{{agent_personality}}\n{{agent_instruction}}",
   );
   fs.writeFileSync(path.join(builtin_root, "subagent.md"), "Test subagent prompt.");
   fs.writeFileSync(path.join(builtin_root, "personality.md"), "Test personality.");
@@ -282,6 +318,7 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
     faux_state.scenario = "full_flow";
     faux_state.step = 0;
     faux_state.prompts = [];
+    faux_state.system_prompts = [];
     faux_state.tool_results = [];
     faux_state.pending_entered = null;
     faux_state.release_pending = null;
@@ -604,6 +641,94 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
       });
     } finally {
       vi.useRealTimers();
+      await collect_failure(failures, async () => await runtime?.close());
+      await host.dispose(failures);
+      await collect_failure(failures, () => resources.dispose());
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("ACP 回合支持主代理批派发 subagent、子代理 workspace_run 逐次审批及跨工程自定义指令", async () => {
+    using app_root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-subagent-app-"));
+    using workspace_root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-subagent-cwd-"));
+    faux_state.scenario = "subagent_flow";
+    faux_state.step = 0;
+
+    fs.mkdirSync(path.join(app_root.path, "userdata"), { recursive: true });
+    fs.writeFileSync(
+      path.join(app_root.path, "userdata", "config.json"),
+      JSON.stringify({ agent_instruction: "ACP 跨工程自定义指令：保留角色敬称" }),
+    );
+
+    vi.spyOn(AgentWorkspaceService.prototype, "run").mockImplementation(async (input) => {
+      input.output?.({ stdout: "subagent check ok\n", stderr: "", line: "subagent check ok" });
+      return { images: [], execution: workspace_execution({ checked: true }) };
+    });
+
+    let runtime: AcpAgentBackendRuntime | null = null;
+    const { resourceOptions, hostOptions } = create_host_options(app_root.path);
+    const failures: unknown[] = [];
+    const resources = await BackendResources.start(resourceOptions);
+    const host = await AgentRuntimeHost.start({
+      resources,
+      ...hostOptions,
+      publishAgent: (topic, payload) => runtime?.publish_event(topic, payload),
+      questionWait: (project) => runtime?.question_wait(project),
+      authorizeWorkspaceRun: (project, request, signal) =>
+        runtime!.authorize_workspace_run(project, request, signal),
+    });
+    const { services } = host;
+    runtime = new AcpAgentBackendRuntime(services);
+    try {
+      const updates: SessionUpdate[] = [];
+      const permission_calls: string[] = [];
+      const test_client = client({ name: "acp-subagent-client" })
+        .onNotification(methods.client.session.update, ({ params }) => {
+          updates.push(params.update);
+        })
+        .onRequest(methods.client.session.requestPermission, ({ params }) => {
+          permission_calls.push(params.toolCall.toolCallId);
+          return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        });
+
+      await test_client.connectWith(create_acp_agent_app(runtime), async (context) => {
+        await context.request(methods.agent.initialize, {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        const session = await context.request(methods.agent.session.new, {
+          cwd: workspace_root.path,
+          mcpServers: [],
+        });
+        const result = await context.request(methods.agent.session.prompt, {
+          sessionId: session.sessionId,
+          prompt: [{ type: "text", text: "派发子代理复核全册" }],
+        });
+        expect(result).toEqual({ stopReason: "end_turn" });
+
+        // 两个并行子代理各自的 workspace_run 都经由 ACP 权限审批后执行。
+        expect(permission_calls).toHaveLength(2);
+        // 主会话收到了跨工程自定义指令。
+        expect(
+          faux_state.system_prompts.some((prompt) =>
+            prompt.includes("ACP 跨工程自定义指令：保留角色敬称"),
+          ),
+        ).toBe(true);
+        // 主时间线的 1:N 子代理委派条目正常投影给 ACP Client，且最终文本送达。
+        expect(
+          updates.filter((u) => u.sessionUpdate === "tool_call" && u.name === "subagent").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+          updates.some(
+            (u) =>
+              u.sessionUpdate === "agent_message_chunk" &&
+              u.content.type === "text" &&
+              u.content.text.includes("全册子代理复核已完成"),
+          ),
+        ).toBe(true);
+        await context.request(methods.agent.session.close, { sessionId: session.sessionId });
+      });
+    } finally {
       await collect_failure(failures, async () => await runtime?.close());
       await host.dispose(failures);
       await collect_failure(failures, () => resources.dispose());

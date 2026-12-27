@@ -58,6 +58,7 @@ import {
   type AgentUsageSnapshot,
 } from "../../shared/agent";
 import {
+  AGENT_SUBAGENT_MAX_CONCURRENCY,
   type AgentSubagentMetrics,
   type AgentSubagentPersonaId,
   type AgentSubagentSnapshot,
@@ -95,7 +96,7 @@ import {
 } from "./agent-subagent";
 import { format_agent_skills_for_system_prompt } from "./agent-skills";
 import {
-  insert_agent_personality,
+  build_agent_system_prompt,
   load_agent_personality,
   load_agent_subagent_prompt,
   load_agent_system_prompt,
@@ -145,7 +146,7 @@ type AgentServiceOptions = {
   userAgent: string;
   runtimeGate: ProjectOperationGate;
   workspace: AgentWorkspacePort;
-  images: Pick<AgentImageService, "prepare" | "prepare_jpeg">;
+  images: Pick<AgentImageService, "prepare" | "prepare_content">;
   logManager: Pick<LogWriter, "scope">;
   publish: (
     topic: typeof AGENT_CHAT_EVENT_TOPIC,
@@ -1439,10 +1440,13 @@ export class AgentService {
       subagentTools: [this.create_workspace_run_tool("subagent")],
       continueText: () => this.read_continue_text(),
       systemPrompt: () => {
-        const override = this.settings.read_setting().agent_personality;
-        return insert_agent_personality(
+        const setting = this.settings.read_setting();
+        return build_agent_system_prompt(
           resources.baseSystemPrompt,
-          typeof override === "string" ? override : resources.defaultPersonality,
+          typeof setting.agent_personality === "string"
+            ? setting.agent_personality
+            : resources.defaultPersonality,
+          typeof setting.agent_instruction === "string" ? setting.agent_instruction : "",
         );
       },
       subagentPrompt: resources.subagentPrompt,
@@ -1645,9 +1649,14 @@ export class AgentService {
     const execution = this.require_execution();
     this.runtime_gate.assert_agent_runtime(execution.lease);
     // 运行中切模只影响下一轮，子会话必须沿用本轮实际生效的配置。
-    const { id, thinking } = this.model_config!;
+    const { id, thinking, threshold } = this.model_config!;
     const model = { id, thinkingLevel: thinking.level };
-    const personas = pick_subagent_personas(prompts.length); // 本批激活的独立角色槽位列表（至多 4 个）。
+    // 单批并发槽数同时受模型并发设置与角色池上限约束，0（自动）沿用角色池上限。
+    const concurrency =
+      threshold.concurrency_limit > 0
+        ? Math.min(AGENT_SUBAGENT_MAX_CONCURRENCY, threshold.concurrency_limit)
+        : AGENT_SUBAGENT_MAX_CONCURRENCY;
+    const personas = pick_subagent_personas(Math.min(prompts.length, concurrency)); // 本批激活的独立角色槽位列表。
     // 每位角色独占一条执行循环。共享迭代器同步取下一项，回执按输入下标写回。
     const pending = prompts.entries(); // 共享任务队列迭代器，供各角色槽拉取下一项。
     const results = Array.from<AgentSubagentToolResult>({ length: prompts.length }); // 与输入下标严格对齐的回执数组。
