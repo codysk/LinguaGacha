@@ -78,7 +78,7 @@ node skills/linguagacha-acp/scripts/setup.mjs configure \
 - `--api-url <url>`：自定义接口根地址（省略时取供应商默认地址；使用中转站或 `custom` 供应商时必填）。
 - `--model <model_id>`：远端模型标识（如 `deepseek-chat`、`gpt-5.4`、`claude-sonnet-4-5`、`gemini-2.5-pro`）。
 - `--thinking <level>`：思考等级（`DEFAULT`、`OFF`、`LOW`、`MEDIUM`、`HIGH`、`XHIGH`、`MAX`，默认 `DEFAULT`）。
-- `--concurrency <n>`：并发上限（`0` 表示自动调度，默认 `0`）。
+- `--concurrency <n>`：并发上限，同时约束批量请求与并行子代理并发槽数（`0` 表示自动调度，子代理上限 4 槽；默认 `0`）。
 - `--app-root <dir>`：Windows 便携目录或已解压的 Linux 目录（自动定位 `<dir>/userdata/config.json`）。
 - `--config <path>`：显式指定 `config.json` 路径（优先级最高）。
 
@@ -140,9 +140,10 @@ node skills/linguagacha-acp/scripts/setup.mjs verify --bin ./LinguaGacha.AppImag
 ```
 
 - 使用兼容 OpenAI / Anthropic / Gemini 的第三方代理时，可将 `provider` 设为 `"custom"`，并显式填写 `protocol`、`api_url`、`api_key` 与 `model_id`。
+- 可选顶层字段 `agent_instruction`（字符串）用于配置跨工程生效的全局自定义指令，ACP 会话会自动继承。
 - 建议将 `config.json` 权限设为 `600`（仅当前用户可读），避免密钥泄露。
 
 ## 5. 代理与首次运行准备
 
 - **网络代理**：通过环境变量 `LG_PROXY` 传入（支持 `http://host:port`、`https://host:port`、`socks5://host:port`，**不支持** URL 内嵌用户名密码）。`LinguaGacha` 会将该代理统一应用到后端 HTTP、工作区 Node 与 Chromium；代理不可达时直接失败，不静默直连。
-- **首次运行联网**：首次执行漫画/媒体等技能会自动下载工作区 Node 环境、Python 依赖及约 108 MB 推理模型并缓存在 `<data_root>/userdata/`（`node/`、`python/`、`models/`），后续运行可直接复用。
+- **首次运行联网**：首次执行漫画/PDF/媒体等技能会自动下载工作区 Node/Python 运行时、依赖及数百 MB 推理模型并缓存在 `<data_root>/userdata/`（`node/`、`python/`、`models/`），首次冷启动耗时较长，后续运行可直接复用。

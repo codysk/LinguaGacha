@@ -29,8 +29,8 @@ node scripts/setup.mjs verify --bin ./LinguaGacha.AppImage
 
 ## 1. 运行前提与启动命令
 
-- **模型与并发配置**：ACP 模式直接沿用 `LinguaGacha` 桌面端的全局模型与并发配置（位于应用 `userdata/` 目录），首版不通过 ACP `configOptions` 切换模型。无 GUI 机器需预先准备配置好的 `userdata/`。
-- **首次运行联网**：漫画、媒体等任务首次运行会下载工作区 Node 环境、Python 依赖及约 108 MB 推理模型，须保持网络可用。
+- **模型、并发与全局指令**：ACP 模式直接沿用 `LinguaGacha` 桌面端位于 `userdata/config.json` 的全局配置（包括主控模型、并发上限 `concurrency_limit`、跨工程自定义指令 `agent_instruction` 与人格设定），首版不通过 ACP `configOptions` 切换模型。`concurrency_limit` 同时约束批量请求与并行子代理的并发槽数（`0` 为自动，子代理上限 4 槽）。无 GUI 机器需预先准备配置好的 `userdata/`。
+- **首次运行联网**：漫画、PDF、媒体等任务首次运行会自动下载工作区 Node/Python 运行时、依赖及数百 MB 推理模型并缓存在 `userdata/`，须保持网络可用并为首次冷启动预留充足超时。
 - **传输约束**：`stdin`/`stdout` 仅用于 UTF-8 NDJSON JSON-RPC 2.0 协议帧；所有日志、诊断与启动错误都输出到 `stderr`，切勿将 `stderr` 当作协议帧解析。
 
 按平台启动 ACP 服务端（作为子进程拉起并接管其 `stdin`/`stdout`）：
@@ -99,7 +99,7 @@ node scripts/setup.mjs verify --bin ./LinguaGacha.AppImage
 
 服务端按顺序推送：
 - `agent_message_chunk` / `agent_thought_chunk`：助手输出与思考增量。
-- `tool_call` / `tool_call_update`：工具调用状态与输出。
+- `tool_call` / `tool_call_update`：工具调用状态与输出（包括主代理批派发的 `subagent` 1:N 委派条目）。
 - `plan`：当前阶段计划（`doing`）。
 - `usage_update`：上下文窗口用量。
 
@@ -110,11 +110,12 @@ node scripts/setup.mjs verify --bin ./LinguaGacha.AppImage
 
 ### 3.2 `session/request_permission`（服务端 → 客户端请求）
 
-LinguaGacha Agent 每次执行 `workspace_run` 脚本前都会发起一次授权请求（**不持久化**）：
+LinguaGacha 主代理及其并行子代理每次执行 `workspace_run` 脚本前都会发起一次授权请求（**不持久化**）：
 
 - `toolCall.name` 为 `"workspace_run"`，`toolCall.kind` 为 `"execute"`，`toolCall.rawInput` 包含 `{ script, timeout_ms }`。
 - 可选 `options`：`allow_once`（`kind: "allow_once"`）与 `reject_once`（`kind: "reject_once"`）。
 - 返回格式：`{ outcome: { outcome: "selected", optionId: "allow_once" } }` 或 `"reject_once"`。
+- **并发与子代理说明**：漫画视觉 QA、PDF 并行翻译等流程会同时运行多个 `subagent`，服务端可能**并发**发出多条 `session/request_permission`，且子代理脚本的 `toolCallId` 属于子会话（未必先出现过主会话 `tool_call` 通知）。客户端须按 JSON-RPC 请求 `id` 独立并发响应，切勿假设同一时刻仅有一条在途权限请求或因未见过 `toolCallId` 而拒签。
 
 > [!WARNING]
 > 漫画/图片、PDF、音视频与多数游戏引擎流程高度依赖 `workspace_run`，忽略或拒绝该请求会导致任务阻塞或失败。同时注意：`workspace_run` 以当前系统账户直接执行，**无操作系统沙箱**，客户端应审查 `rawInput.script` 或仅在受信任的本机环境放行。
