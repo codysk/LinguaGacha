@@ -735,4 +735,123 @@ describe("ACP Agent 端到端集成（真实 AgentRuntimeHost + AgentService + .
     }
     expect(failures).toEqual([]);
   });
+
+  it("断连关闭后可通过新连接 session/list + session/load/resume 重开真实 .lg 工程并续跑", async () => {
+    using app_root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-resume-app-"));
+    using workspace_root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-resume-cwd-"));
+    faux_state.scenario = "followup";
+    faux_state.step = 0;
+
+    let runtime: AcpAgentBackendRuntime | null = null;
+    const { resourceOptions, hostOptions } = create_host_options(app_root.path);
+    const failures: unknown[] = [];
+    const resources = await BackendResources.start(resourceOptions);
+    const host = await AgentRuntimeHost.start({
+      resources,
+      ...hostOptions,
+      publishAgent: (topic, payload) => runtime?.publish_event(topic, payload),
+      questionWait: (project) => runtime?.question_wait(project),
+    });
+    runtime = new AcpAgentBackendRuntime(host.services);
+    try {
+      let saved_session_id = "";
+      // 第 1 次连接：创建会话、跑完一轮后关闭（模拟中断后保留 project.lg）。
+      await client({ name: "first-conn" }).connectWith(
+        create_acp_agent_app(runtime),
+        async (context) => {
+          await context.request(methods.agent.initialize, {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: {},
+          });
+          const session = await context.request(methods.agent.session.new, {
+            cwd: workspace_root.path,
+            mcpServers: [],
+            configOptions: [
+              { configId: "source_language", value: "JA" },
+              { configId: "target_language", value: "EN" },
+            ],
+          });
+          saved_session_id = session.sessionId;
+          await context.request(methods.agent.session.prompt, {
+            sessionId: saved_session_id,
+            prompt: [{ type: "text", text: "第一轮翻译" }],
+          });
+          await context.request(methods.agent.session.close, { sessionId: saved_session_id });
+        },
+      );
+
+      // 第 2 次全新连接：list 发现会话 -> load 回放历史并还原语言 -> resume 续跑第二轮。
+      const replayed: SessionUpdate[] = [];
+      const second_client = client({ name: "second-conn" }).onNotification(
+        methods.client.session.update,
+        ({ params }) => {
+          replayed.push(params.update);
+        },
+      );
+      await second_client.connectWith(create_acp_agent_app(runtime), async (context) => {
+        const init = await context.request(methods.agent.initialize, {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        expect(init.agentCapabilities).toMatchObject({
+          loadSession: true,
+          sessionCapabilities: { options: {}, list: {}, resume: {}, close: {} },
+        });
+
+        const listed = await context.request(methods.agent.session.list, {
+          cwd: workspace_root.path,
+        });
+        expect(listed.sessions).toEqual([
+          expect.objectContaining({ sessionId: saved_session_id }),
+        ]);
+
+        const loaded = await context.request(methods.agent.session.load, {
+          sessionId: saved_session_id,
+          cwd: workspace_root.path,
+          mcpServers: [],
+        });
+        expect(loaded.configOptions).toMatchObject([
+          { id: "source_language", currentValue: "JA" },
+          { id: "target_language", currentValue: "EN" },
+        ]);
+        await vi.waitFor(() =>
+          expect(replayed).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                sessionUpdate: "user_message_chunk",
+                content: { type: "text", text: "第一轮翻译" },
+              }),
+              expect.objectContaining({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "术语一致性复核通过。" },
+              }),
+            ]),
+          ),
+        );
+
+        await context.request(methods.agent.session.close, { sessionId: saved_session_id });
+        const resumed = await context.request(methods.agent.session.resume, {
+          sessionId: saved_session_id,
+          cwd: workspace_root.path,
+          mcpServers: [],
+        });
+        expect(resumed.configOptions).toMatchObject([
+          { id: "source_language", currentValue: "JA" },
+          { id: "target_language", currentValue: "EN" },
+        ]);
+        await expect(
+          context.request(methods.agent.session.prompt, {
+            sessionId: saved_session_id,
+            prompt: [{ type: "text", text: "从断点继续导出译图" }],
+          }),
+        ).resolves.toEqual({ stopReason: "end_turn" });
+        await context.request(methods.agent.session.close, { sessionId: saved_session_id });
+      });
+    } finally {
+      await collect_failure(failures, async () => await runtime?.close());
+      await host.dispose(failures);
+      await collect_failure(failures, () => resources.dispose());
+    }
+    expect(failures).toEqual([]);
+  });
 });

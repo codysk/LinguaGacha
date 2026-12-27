@@ -88,10 +88,12 @@ function default_language_settings(): LanguageSettings {
   };
 }
 
-function apply_initial_options(
+function apply_option_overrides(
+  base: LanguageSettings,
   initial: readonly InitialSessionConfigOption[] | undefined,
-): LanguageSettings {
-  const settings = default_language_settings();
+): { settings: LanguageSettings; changed: boolean } {
+  const settings: LanguageSettings = { ...base };
+  let changed = false;
   const seen = new Set<string>();
   for (const option of initial ?? []) {
     if (seen.has(option.configId)) {
@@ -104,13 +106,25 @@ function apply_initial_options(
     if ("type" in option) continue;
     if (option.configId === SOURCE_LANGUAGE_OPTION_ID) {
       const value = normalize_source_language_code(option.value);
-      if (value !== null) settings.sourceLanguage = value;
+      if (value !== null && value !== settings.sourceLanguage) {
+        settings.sourceLanguage = value;
+        changed = true;
+      }
     } else if (option.configId === TARGET_LANGUAGE_OPTION_ID) {
       const value = normalize_target_language_code(option.value);
-      if (value !== null) settings.targetLanguage = value;
+      if (value !== null && value !== settings.targetLanguage) {
+        settings.targetLanguage = value;
+        changed = true;
+      }
     }
   }
-  return settings;
+  return { settings, changed };
+}
+
+function apply_initial_options(
+  initial: readonly InitialSessionConfigOption[] | undefined,
+): LanguageSettings {
+  return apply_option_overrides(default_language_settings(), initial).settings;
 }
 
 function set_language_option(
@@ -240,7 +254,13 @@ export function create_acp_agent_app(runtime: AcpAgentRuntime): AgentApp {
           version: runtime.agentVersion ?? AGENT_VERSION,
         },
         agentCapabilities: {
-          sessionCapabilities: { options: {}, close: {} },
+          ...(runtime.loadSession !== undefined ? { loadSession: true } : {}),
+          sessionCapabilities: {
+            options: {},
+            ...(runtime.listSessions !== undefined ? { list: {} } : {}),
+            ...(runtime.resumeSession !== undefined ? { resume: {} } : {}),
+            close: {},
+          },
         },
       };
     })
@@ -269,6 +289,107 @@ export function create_acp_agent_app(runtime: AcpAgentRuntime): AgentApp {
       });
       state.sessions.set(sessionId, { runtime: runtime_session, settings });
       return { sessionId, configOptions: config_options(settings) };
+    })
+    .onRequest(methods.agent.session.list, async ({ params }) => {
+      if (runtime.listSessions === undefined) {
+        throw RequestError.methodNotFound(methods.agent.session.list);
+      }
+      if (params.cwd !== undefined && params.cwd !== null) {
+        await validate_cwd(params.cwd);
+      }
+      const sessions = await runtime.listSessions(
+        params.cwd !== undefined && params.cwd !== null ? { cwd: params.cwd } : {},
+      );
+      return {
+        sessions: sessions.map((item) => ({
+          sessionId: item.sessionId,
+          cwd: item.cwd,
+          ...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+        })),
+      };
+    })
+    .onRequest(methods.agent.session.resume, async ({ params, client }) => {
+      if (runtime.resumeSession === undefined) {
+        throw RequestError.methodNotFound(methods.agent.session.resume);
+      }
+      reject_unsupported_session_parameters(params);
+      await validate_cwd(params.cwd);
+      // 先校验初始覆盖列表无重复 configId，避免无效请求触碰磁盘工程。
+      apply_initial_options(params.configOptions);
+      if (state.sessions.has(params.sessionId)) {
+        throw RequestError.invalidRequest(
+          { sessionId: params.sessionId },
+          "Session is already active on this connection",
+        );
+      }
+      const restored = await runtime.resumeSession({
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        clientCapabilities: state.clientCapabilities,
+        client,
+        mcpServers: params.mcpServers ?? [],
+      });
+      const { settings, changed } = apply_option_overrides(
+        {
+          sourceLanguage: restored.sourceLanguage,
+          targetLanguage: restored.targetLanguage,
+        },
+        params.configOptions,
+      );
+      if (changed) {
+        try {
+          await restored.session.setLanguages(settings.sourceLanguage, settings.targetLanguage);
+        } catch (error) {
+          await restored.session.close().catch(() => undefined);
+          throw error;
+        }
+      }
+      state.sessions.set(params.sessionId, { runtime: restored.session, settings });
+      return { configOptions: config_options(settings) };
+    })
+    .onRequest(methods.agent.session.load, async ({ params, client }) => {
+      if (runtime.loadSession === undefined) {
+        throw RequestError.methodNotFound(methods.agent.session.load);
+      }
+      reject_unsupported_session_parameters(params);
+      await validate_cwd(params.cwd);
+      apply_initial_options(params.configOptions);
+      if (state.sessions.has(params.sessionId)) {
+        throw RequestError.invalidRequest(
+          { sessionId: params.sessionId },
+          "Session is already active on this connection",
+        );
+      }
+      const restored = await runtime.loadSession({
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        clientCapabilities: state.clientCapabilities,
+        client,
+        mcpServers: params.mcpServers,
+        observe: async (update) => {
+          await client.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update,
+          });
+        },
+      });
+      const { settings, changed } = apply_option_overrides(
+        {
+          sourceLanguage: restored.sourceLanguage,
+          targetLanguage: restored.targetLanguage,
+        },
+        params.configOptions,
+      );
+      if (changed) {
+        try {
+          await restored.session.setLanguages(settings.sourceLanguage, settings.targetLanguage);
+        } catch (error) {
+          await restored.session.close().catch(() => undefined);
+          throw error;
+        }
+      }
+      state.sessions.set(params.sessionId, { runtime: restored.session, settings });
+      return { configOptions: config_options(settings) };
     })
     .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
       const session = session_or_throw(state, params.sessionId);

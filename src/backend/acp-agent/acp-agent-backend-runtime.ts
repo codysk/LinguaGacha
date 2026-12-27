@@ -5,11 +5,19 @@ import type {
   AgentContext,
   ClientCapabilities,
   ContentBlock,
+  SessionUpdate,
   StopReason,
+  ToolCallStatus,
 } from "@agentclientprotocol/sdk";
 import { methods, RequestError } from "@agentclientprotocol/sdk";
 
-import type { ConfiguredSourceLanguageCode, TargetLanguageCode } from "../../domain/language";
+import {
+  normalize_source_language_code,
+  normalize_target_language_code,
+  type ConfiguredSourceLanguageCode,
+  type TargetLanguageCode,
+} from "../../domain/language";
+import { DEFAULT_PROJECT_LANGUAGE_SETTINGS } from "../../domain/project-settings";
 import type { JsonRecord, JsonSnapshot } from "../../domain/json";
 import {
   format_agent_path_request,
@@ -18,6 +26,8 @@ import {
 import {
   AGENT_QUESTION_TIMEOUT_MS,
   type AgentChatEvent,
+  type AgentChatSnapshot,
+  type AgentEntry,
   type AgentPendingQuestion,
   type AgentQuestionResponse,
 } from "../../shared/agent";
@@ -31,18 +41,23 @@ import { AcpAgentEventMapper } from "./acp-agent-event-mapper";
 import { AcpAgentMcpSessions } from "./acp-agent-mcp";
 import type {
   AcpAgentRuntime,
+  AcpAgentRuntimeLoadOptions,
   AcpAgentRuntimePromptOptions,
+  AcpAgentRuntimeRestoredSession,
+  AcpAgentRuntimeResumeOptions,
   AcpAgentRuntimeSession,
   AcpAgentRuntimeSessionOptions,
+  AcpAgentRuntimeSessionSummary,
 } from "./acp-agent-runtime";
 
 const OUTPUT_ROOT_NAME = "linguagacha-output";
 const PROJECT_FILE_NAME = "project.lg";
 const PROJECT_SIDECAR_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
+const SAFE_SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/u;
 
 export type AcpAgentBackendRuntimeServices = Pick<
   BackendServices<AgentService>,
-  "create_project" | "close_project" | "projects"
+  "create_project" | "open_project" | "close_project" | "projects"
 > & {
   app: {
     settings: BackendServices<AgentService>["app"]["settings"];
@@ -131,6 +146,70 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
       closed: false,
     };
     this.sessions.set(binding.sessionId, binding);
+    return this.bind_session_handle(binding);
+  }
+
+  public async resumeSession(
+    options: AcpAgentRuntimeResumeOptions,
+  ): Promise<AcpAgentRuntimeRestoredSession> {
+    return await this.restore_session(options);
+  }
+
+  public async loadSession(
+    options: AcpAgentRuntimeLoadOptions,
+  ): Promise<AcpAgentRuntimeRestoredSession> {
+    return await this.restore_session(options, options.observe);
+  }
+
+  public async listSessions(
+    options: Readonly<{ cwd?: string | undefined }>,
+  ): Promise<readonly AcpAgentRuntimeSessionSummary[]> {
+    if (options.cwd === undefined) {
+      return [...this.sessions.values()]
+        .filter((binding) => !binding.closed)
+        .map((binding) => ({
+          sessionId: binding.sessionId,
+          cwd: binding.cwd,
+          ...(fs.exists(binding.projectPath)
+            ? { updatedAt: new Date(fs.stat(binding.projectPath).mtimeMs).toISOString() }
+            : {}),
+        }));
+    }
+    const cwd = fs.real_path(options.cwd);
+    const output_parent = path.join(cwd, OUTPUT_ROOT_NAME);
+    if (!fs.exists(output_parent) || !fs.stat(output_parent).isDirectory()) return [];
+    const real_output_parent = fs.real_path(output_parent);
+    if (!is_inside_path(cwd, real_output_parent)) return [];
+
+    const items: Array<AcpAgentRuntimeSessionSummary & { mtimeMs: number }> = [];
+    for (const name of fs.read_dir_names(real_output_parent)) {
+      if (!is_safe_session_id(name)) continue;
+      const candidate_dir = path.join(real_output_parent, name);
+      if (!fs.exists(candidate_dir) || !fs.stat(candidate_dir).isDirectory()) continue;
+      const real_dir = fs.real_path(candidate_dir);
+      if (!is_inside_path(real_output_parent, real_dir)) continue;
+      const project_path = path.join(real_dir, PROJECT_FILE_NAME);
+      if (!fs.exists(project_path)) continue;
+      const stat = fs.stat(project_path);
+      if (!stat.isFile()) continue;
+      const real_project = fs.real_path(project_path);
+      if (!is_inside_path(real_dir, real_project)) continue;
+      items.push({
+        sessionId: name,
+        cwd,
+        updatedAt: new Date(stat.mtimeMs).toISOString(),
+        mtimeMs: stat.mtimeMs,
+      });
+    }
+    items.sort((left, right) => right.mtimeMs - left.mtimeMs);
+    return items.map(({ sessionId, cwd: session_cwd, updatedAt }) => ({
+      sessionId,
+      cwd: session_cwd,
+      updatedAt,
+    }));
+  }
+
+  private bind_session_handle(binding: SessionBinding): AcpAgentRuntimeSession {
     return {
       setLanguages: async (sourceLanguage, targetLanguage) => {
         if (binding.projectId === null) {
@@ -148,6 +227,70 @@ export class AcpAgentBackendRuntime implements AcpAgentRuntime {
       },
       prompt: (content, prompt_options) => this.prompt(binding, content, prompt_options),
       close: () => this.close_session(binding),
+    };
+  }
+
+  /** 按 `<cwd>/linguagacha-output/<sessionId>/project.lg` 重开既有工程并可选回放历史。 */
+  private async restore_session(
+    options: AcpAgentRuntimeResumeOptions,
+    replay_observe?: (update: SessionUpdate) => void | Promise<void>,
+  ): Promise<AcpAgentRuntimeRestoredSession> {
+    if (this.sessions.has(options.sessionId)) {
+      throw RequestError.invalidRequest(
+        { sessionId: options.sessionId },
+        "Session is already active",
+      );
+    }
+    const { cwd, outputDir, projectPath } = resolve_existing_session_paths(
+      options.cwd,
+      options.sessionId,
+    );
+    const mcp = await AcpAgentMcpSessions.connect(cwd, options.mcpServers ?? []);
+    let projectId: string;
+    let sourceLanguage: ConfiguredSourceLanguageCode;
+    let targetLanguage: TargetLanguageCode;
+    try {
+      const opened = await this.services.open_project({ path: projectPath });
+      const parsed = read_opened_project_receipt(opened);
+      projectId = parsed.projectId;
+      sourceLanguage = parsed.sourceLanguage;
+      targetLanguage = parsed.targetLanguage;
+    } catch (error) {
+      await mcp.close().catch(() => undefined);
+      throw error;
+    }
+    const binding: SessionBinding = {
+      sessionId: options.sessionId,
+      cwd,
+      outputDir,
+      projectPath,
+      sourceLanguage,
+      targetLanguage,
+      clientCapabilities: options.clientCapabilities,
+      client: options.client,
+      mcp,
+      projectId,
+      turnCount: 0,
+      mapper: null,
+      promptAbort: null,
+      promptDone: null,
+      closePromise: null,
+      closed: false,
+    };
+    this.sessions.set(binding.sessionId, binding);
+    if (replay_observe !== undefined) {
+      try {
+        const snapshot = this.require_agent(binding).get_snapshot();
+        await replay_history_entries(snapshot, replay_observe);
+      } catch (error) {
+        await this.close_session(binding).catch(() => undefined);
+        throw error;
+      }
+    }
+    return {
+      session: this.bind_session_handle(binding),
+      sourceLanguage,
+      targetLanguage,
     };
   }
 
@@ -523,3 +666,142 @@ function format_parsed_prompt({ prompt, paths }: ParsedPromptContent, first_turn
 }
 
 const zh_text = (key: LocaleKey) => format_i18n_message("zh-CN", key);
+
+function is_safe_session_id(session_id: string): boolean {
+  return (
+    session_id !== "" &&
+    session_id !== "." &&
+    session_id !== ".." &&
+    SAFE_SESSION_ID_PATTERN.test(session_id)
+  );
+}
+
+/** 仅允许在 `<cwd>/linguagacha-output/<sessionId>/project.lg` 真实边界内恢复既有工程。 */
+function resolve_existing_session_paths(
+  raw_cwd: string,
+  session_id: string,
+): { cwd: string; outputDir: string; projectPath: string } {
+  if (!is_safe_session_id(session_id)) throw RequestError.sessionNotFound(session_id);
+  const cwd = fs.real_path(raw_cwd);
+  const output_parent = path.join(cwd, OUTPUT_ROOT_NAME);
+  if (!fs.exists(output_parent) || !fs.stat(output_parent).isDirectory()) {
+    throw RequestError.sessionNotFound(session_id);
+  }
+  const real_output_parent = fs.real_path(output_parent);
+  if (!is_inside_path(cwd, real_output_parent)) throw RequestError.sessionNotFound(session_id);
+
+  const requested_output = path.join(real_output_parent, session_id);
+  if (!fs.exists(requested_output) || !fs.stat(requested_output).isDirectory()) {
+    throw RequestError.sessionNotFound(session_id);
+  }
+  const outputDir = fs.real_path(requested_output);
+  if (!is_inside_path(real_output_parent, outputDir)) {
+    throw RequestError.sessionNotFound(session_id);
+  }
+  const requested_project = path.join(outputDir, PROJECT_FILE_NAME);
+  if (!fs.exists(requested_project) || !fs.stat(requested_project).isFile()) {
+    throw RequestError.sessionNotFound(session_id);
+  }
+  const projectPath = fs.real_path(requested_project);
+  if (!is_inside_path(outputDir, projectPath)) {
+    throw RequestError.sessionNotFound(session_id);
+  }
+  return { cwd, outputDir, projectPath };
+}
+
+function read_opened_project_receipt(opened: JsonRecord): {
+  projectId: string;
+  sourceLanguage: ConfiguredSourceLanguageCode;
+  targetLanguage: TargetLanguageCode;
+} {
+  const project = opened["project"];
+  if (typeof project !== "object" || project === null) {
+    throw new Error("ACP session project was opened without metadata.");
+  }
+  const record = project as Record<string, unknown>;
+  const projectId = record["projectId"];
+  if (typeof projectId !== "string" || projectId === "") {
+    throw new Error("ACP session project was opened without an identity.");
+  }
+  const settings =
+    typeof record["settings"] === "object" && record["settings"] !== null
+      ? (record["settings"] as Record<string, unknown>)
+      : null;
+  const sourceLanguage =
+    normalize_source_language_code(
+      typeof settings?.["source_language"] === "string" ? settings["source_language"] : "",
+    ) ?? DEFAULT_PROJECT_LANGUAGE_SETTINGS.source_language;
+  const targetLanguage =
+    normalize_target_language_code(
+      typeof settings?.["target_language"] === "string" ? settings["target_language"] : "",
+    ) ?? DEFAULT_PROJECT_LANGUAGE_SETTINGS.target_language;
+  return { projectId, sourceLanguage, targetLanguage };
+}
+
+/** `session/load` 按持久化时间线回放历史消息与工具终态，不触发新执行。 */
+async function replay_history_entries(
+  snapshot: AgentChatSnapshot,
+  observe: (update: SessionUpdate) => void | Promise<void>,
+): Promise<void> {
+  for (const entry of snapshot.entries) {
+    await replay_entry(entry, observe);
+  }
+}
+
+async function replay_entry(
+  entry: AgentEntry,
+  observe: (update: SessionUpdate) => void | Promise<void>,
+): Promise<void> {
+  if (entry.kind === "user_message") {
+    await observe({
+      sessionUpdate: "user_message_chunk",
+      messageId: entry.id,
+      content: { type: "text", text: entry.text },
+    });
+    return;
+  }
+  if (entry.kind === "assistant_message") {
+    for (const part of entry.parts) {
+      if (part.text === "") continue;
+      await observe({
+        sessionUpdate: part.kind === "text" ? "agent_message_chunk" : "agent_thought_chunk",
+        messageId: entry.id,
+        content: { type: "text", text: part.text },
+      });
+    }
+    return;
+  }
+  if (entry.kind === "tool_call") {
+    const status: ToolCallStatus =
+      entry.status === "success"
+        ? "completed"
+        : entry.status === "running"
+          ? "in_progress"
+          : "failed";
+    await observe({
+      sessionUpdate: "tool_call",
+      toolCallId: entry.id,
+      title: entry.toolName,
+      name: entry.toolName,
+      rawInput: parse_json_or_raw(entry.input),
+      status,
+      ...(entry.output === null
+        ? {}
+        : {
+            content: entry.output.map((text) => ({
+              type: "content" as const,
+              content: { type: "text" as const, text },
+            })),
+            rawOutput: entry.output,
+          }),
+    });
+  }
+}
+
+function parse_json_or_raw(input: string): unknown {
+  try {
+    return JSON.parse(input) as unknown;
+  } catch {
+    return input;
+  }
+}

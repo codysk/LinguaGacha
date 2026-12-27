@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { client, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import {
+  client,
+  methods,
+  PROTOCOL_VERSION,
+  type SessionUpdate,
+} from "@agentclientprotocol/sdk";
 import { expect, it, vi } from "vitest";
 
 import type { JsonRecord } from "../../domain/json";
@@ -80,6 +85,16 @@ function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}
     }
     return { project: { projectId: project_id, path: request["path"] } };
   });
+  const open_project = vi.fn(async (request: JsonRecord) => {
+    project_id = "project-opened-1";
+    return {
+      project: {
+        projectId: project_id,
+        path: request["path"],
+        settings: { source_language: "JA", target_language: "ZH" },
+      },
+    };
+  });
   const update_project_settings = vi.fn(async () => ({}));
   const close_project = vi.fn(async () => ({}));
   const services = {
@@ -88,6 +103,7 @@ function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}
       metadata: { read_version_or_default: () => "0.153.0" },
     },
     create_project,
+    open_project,
     close_project,
     projects: {
       require: (id: unknown) => {
@@ -101,6 +117,7 @@ function fixture_services(options: { output?: boolean; sidecars?: boolean } = {}
     agent,
     overrides,
     create_project,
+    open_project,
     close_project,
     update_project_settings,
     setSnapshot: (next: AgentChatSnapshot) => (snapshot = next),
@@ -458,5 +475,148 @@ it("按工程把 elicitation 与 workspace_run 权限路由到对应 ACP client"
       sessionId: session.sessionId,
       toolCall: { toolCallId: "tool-2", name: "workspace_run" },
     });
+  });
+});
+
+it("listSessions 扫描 cwd 下已有工程并按修改时间倒序排列，load/resume 校验路径边界并回放历史", async () => {
+  using root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-restore-"));
+  const output_root = path.join(root.path, "linguagacha-output");
+  const older_dir = path.join(output_root, "linguagacha-older");
+  const newer_dir = path.join(output_root, "linguagacha-newer");
+  const empty_dir = path.join(output_root, "linguagacha-empty");
+  fs.mkdirSync(older_dir, { recursive: true });
+  fs.mkdirSync(newer_dir, { recursive: true });
+  fs.mkdirSync(empty_dir, { recursive: true });
+  const older_lg = path.join(older_dir, "project.lg");
+  const newer_lg = path.join(newer_dir, "project.lg");
+  fs.writeFileSync(older_lg, "older");
+  fs.writeFileSync(newer_lg, "newer");
+  fs.utimesSync(older_lg, new Date("2026-12-26T00:00:00Z"), new Date("2026-12-26T00:00:00Z"));
+  fs.utimesSync(newer_lg, new Date("2026-12-27T00:00:00Z"), new Date("2026-12-27T00:00:00Z"));
+
+  const fixture = fixture_services({ output: true });
+  fixture.setSnapshot({
+    ...empty_snapshot(),
+    entries: [
+      {
+        kind: "user_message",
+        id: "u-1",
+        delivery: "round",
+        text: "翻译漫画",
+        status: "success",
+        createdAt: 1,
+        endedAt: 2,
+        averageTokensPerSecond: null,
+      },
+      {
+        kind: "assistant_message",
+        id: "a-1",
+        parts: [
+          { kind: "thinking", text: "思考中" },
+          { kind: "text", text: "已提取 186 条" },
+        ],
+        status: "success",
+        createdAt: 2,
+      },
+      {
+        kind: "tool_call",
+        id: "t-1",
+        toolName: "workspace_run",
+        input: '{"script":"work()"}',
+        status: "success",
+        output: ["ok"],
+        imageCount: 0,
+        createdAt: 3,
+        endedAt: 4,
+      },
+    ],
+  });
+  const runtime = new AcpAgentBackendRuntime(fixture.services as never);
+
+  const listed = await runtime.listSessions({ cwd: root.path });
+  expect(listed.map((s) => s.sessionId)).toEqual(["linguagacha-newer", "linguagacha-older"]);
+
+  const updates: SessionUpdate[] = [];
+  const app = client({ name: "restore-client" }).onNotification(
+    methods.client.session.update,
+    ({ params }) => {
+      updates.push(params.update);
+    },
+  );
+  await app.connectWith(create_acp_agent_app(runtime), async (context) => {
+    await context.request(methods.agent.initialize, {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {},
+    });
+    // 路径穿越或不存在的 sessionId 均返回 sessionNotFound (-32002)。
+    await expect(
+      context.request(methods.agent.session.resume, {
+        sessionId: "../escape",
+        cwd: root.path,
+        mcpServers: [],
+      }),
+    ).rejects.toMatchObject({ code: -32002 });
+    await expect(
+      context.request(methods.agent.session.resume, {
+        sessionId: "linguagacha-empty",
+        cwd: root.path,
+        mcpServers: [],
+      }),
+    ).rejects.toMatchObject({ code: -32002 });
+
+    const loaded = await context.request(methods.agent.session.load, {
+      sessionId: "linguagacha-newer",
+      cwd: root.path,
+      mcpServers: [],
+    });
+    expect(loaded.configOptions).toMatchObject([
+      { id: "source_language", currentValue: "JA" },
+      { id: "target_language", currentValue: "ZH" },
+    ]);
+    expect(fixture.open_project).toHaveBeenCalledWith({ path: fs.realpathSync(newer_lg) });
+    await vi.waitFor(() =>
+      expect(updates).toEqual([
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "u-1",
+          content: { type: "text", text: "翻译漫画" },
+        },
+        {
+          sessionUpdate: "agent_thought_chunk",
+          messageId: "a-1",
+          content: { type: "text", text: "思考中" },
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "a-1",
+          content: { type: "text", text: "已提取 186 条" },
+        },
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "t-1",
+          title: "workspace_run",
+          name: "workspace_run",
+          rawInput: { script: "work()" },
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "ok" } }],
+          rawOutput: ["ok"],
+        },
+      ]),
+    );
+
+    // 恢复后的 prompt 不会误套用首轮默认翻译流程。
+    const source = path.join(root.path, "chapter");
+    fs.mkdirSync(source);
+    await context.request(methods.agent.session.prompt, {
+      sessionId: "linguagacha-newer",
+      prompt: [
+        { type: "text", text: "继续导出译图" },
+        { type: "resource_link", uri: pathToFileURL(source).href, name: "chapter" },
+      ],
+    });
+    const sent = vi.mocked(fixture.agent.run_unattended).mock.calls[0]?.[0];
+    expect(sent).toContain("继续导出译图");
+    expect(sent).not.toContain("@skill(");
+    await context.request(methods.agent.session.close, { sessionId: "linguagacha-newer" });
   });
 });

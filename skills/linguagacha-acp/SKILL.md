@@ -52,8 +52,8 @@ node scripts/setup.mjs verify --bin ./LinguaGacha.AppImage
 1. **`initialize`**（必选）
    - 发送 `protocolVersion: 1`、`clientInfo` 与 `clientCapabilities`。
    - 若客户端能交互回答提问，声明 `clientCapabilities: { elicitation: { form: {} } }`；未声明时，Agent 提问会在 5 分钟后自动采用推荐第 1 项。
-   - 服务端返回 `agentInfo`（`name: "linguagacha"`、`title: "LinguaGacha"`、`version`）与 `agentCapabilities.sessionCapabilities: { options: {}, close: {} }`。
-   - 服务端不声明 `load`/`resume`、Client 文件系统或终端能力。
+   - 服务端返回 `agentInfo`（`name: "linguagacha"`、`title: "LinguaGacha"`、`version`）与 `agentCapabilities`（`loadSession: true`、`sessionCapabilities: { options: {}, list: {}, resume: {}, close: {} }`）。
+   - 服务端不声明 Client 文件系统或终端能力。
 
 2. **`session/options`**（可选，预览配置项）
    - 参数：`{ cwd, sessionId? }`。`cwd` 须为现存绝对目录；仅返回当前可用 `configOptions`，不会创建会话。
@@ -88,7 +88,13 @@ node scripts/setup.mjs verify --bin ./LinguaGacha.AppImage
 6. **`session/cancel`**（通知，无回执）
    - 参数：`{ sessionId }`。触发停止当前回合；**必须等待**在途 `session/prompt` 返回 `{ stopReason: "cancelled" }` 后再发起下一轮。
 
-7. **`session/close`**（幂等关闭会话）
+7. **`session/list` / `session/resume` / `session/load`**（断点发现与续跑）
+   - **`session/list`**：传 `{ cwd }` 扫描 `<cwd>/linguagacha-output/*/project.lg`，按修改时间倒序返回该工作目录下可恢复的 `{ sessionId, cwd, updatedAt }` 列表（断连或进程重启后可直接找回未完成会话）。
+   - **`session/resume`**：传 `{ sessionId, cwd, mcpServers?, configOptions? }` 重新打开既有 `<cwd>/linguagacha-output/<sessionId>/project.lg` 并还原原语言设置，**不回放历史消息**，返回 `{ configOptions }` 后可直接发送 `session/prompt`（如“继续完成剩余翻译并导出译图”）从断点接续。
+   - **`session/load`**：参数与 `session/resume` 相同，在返回 `{ configOptions }` 前会先按顺序把已持久化的历史消息与工具终态通过 `session/update`（`user_message_chunk` / `agent_message_chunk` / `agent_thought_chunk` / `tool_call`）回放给客户端，适合带 UI 的客户端恢复展示。
+   - 恢复后的会话已有持久化历史，后续 `session/prompt` 不会误套用首轮默认翻译流程；`sessionId` 须位于 `cwd/linguagacha-output/` 内，不存在或越界返回 `-32002`。
+
+8. **`session/close`**（幂等关闭会话）
    - 参数：`{ sessionId }`。若仍有在途回合会先取消并等待收尾，再卸载 `.lg` 工程并回收 MCP 子进程。**不会删除**磁盘上的工程与译文成果。
 
 ## 3. 必须处理的双向消息

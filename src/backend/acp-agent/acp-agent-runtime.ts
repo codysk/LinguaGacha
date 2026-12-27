@@ -19,6 +19,34 @@ export interface AcpAgentRuntimeSessionOptions {
   mcpServers: readonly McpServer[];
 }
 
+/** 恢复已有会话时从持久化工程读取原语言配置，无需调用方重传初始语言。 */
+export interface AcpAgentRuntimeResumeOptions {
+  sessionId: string;
+  cwd: string;
+  clientCapabilities: Readonly<ClientCapabilities>;
+  client: AgentContext;
+  mcpServers: readonly McpServer[];
+}
+
+/** `session/load` 除恢复会话外，还需在响应前按顺序回放已持久化的历史消息。 */
+export interface AcpAgentRuntimeLoadOptions extends AcpAgentRuntimeResumeOptions {
+  observe: (update: SessionUpdate) => void | Promise<void>;
+}
+
+/** 恢复后的会话附带从 `.lg` 工程中还原的语言设置。 */
+export interface AcpAgentRuntimeRestoredSession {
+  session: AcpAgentRuntimeSession;
+  sourceLanguage: ConfiguredSourceLanguageCode;
+  targetLanguage: TargetLanguageCode;
+}
+
+/** `session/list` 返回的磁盘可恢复会话摘要。 */
+export interface AcpAgentRuntimeSessionSummary {
+  sessionId: string;
+  cwd: string;
+  updatedAt?: string | undefined;
+}
+
 /** 单轮 prompt 的更新观察与取消边界。 */
 export interface AcpAgentRuntimePromptOptions {
   observe: (update: SessionUpdate) => void | Promise<void>;
@@ -42,5 +70,10 @@ export interface AcpAgentRuntimeSession {
 export interface AcpAgentRuntime {
   readonly agentVersion?: string | undefined;
   newSession(options: AcpAgentRuntimeSessionOptions): Promise<AcpAgentRuntimeSession>;
+  resumeSession?(options: AcpAgentRuntimeResumeOptions): Promise<AcpAgentRuntimeRestoredSession>;
+  loadSession?(options: AcpAgentRuntimeLoadOptions): Promise<AcpAgentRuntimeRestoredSession>;
+  listSessions?(
+    options: Readonly<{ cwd?: string | undefined }>,
+  ): Promise<readonly AcpAgentRuntimeSessionSummary[]>;
   close(): Promise<void>;
 }

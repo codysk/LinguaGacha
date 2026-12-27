@@ -391,3 +391,114 @@ it("重复初始 configId 拒绝创建 session", async () => {
     expect(fixture.opened).toEqual([]);
   });
 });
+
+it("运行时提供 list/resume/load 时声明对应能力，并支持恢复、历史回放与 configOptions 覆盖", async () => {
+  using cwd = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "lg-acp-agent-restore-"));
+  const set_languages = vi.fn(async () => undefined);
+  const close = vi.fn(async () => undefined);
+  const prompt = vi.fn(async () => "end_turn" as const);
+  const restored_session: AcpAgentRuntimeSession = {
+    setLanguages: set_languages,
+    prompt,
+    close,
+  };
+  const runtime: AcpAgentRuntime = {
+    newSession: vi.fn(async () => restored_session),
+    listSessions: vi.fn(async ({ cwd: filter_cwd }) => [
+      {
+        sessionId: "linguagacha-saved-1",
+        cwd: filter_cwd ?? cwd.path,
+        updatedAt: "2026-12-27T00:00:00.000Z",
+      },
+    ]),
+    resumeSession: vi.fn(async () => ({
+      session: restored_session,
+      sourceLanguage: "JA" as const,
+      targetLanguage: "ZH" as const,
+    })),
+    loadSession: vi.fn(async ({ observe }) => {
+      await observe({
+        sessionUpdate: "user_message_chunk",
+        messageId: "u-1",
+        content: text("上一轮消息"),
+      });
+      await observe({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "a-1",
+        content: text("上一轮回复"),
+      });
+      return {
+        session: restored_session,
+        sourceLanguage: "EN" as const,
+        targetLanguage: "ZH-HANT" as const,
+      };
+    }),
+    close: vi.fn(async () => undefined),
+  };
+
+  const updates: SessionUpdate[] = [];
+  await with_client(
+    runtime,
+    async (agent_context) => {
+      const init = await initialize(agent_context);
+      expect(init.agentCapabilities).toEqual({
+        loadSession: true,
+        sessionCapabilities: { options: {}, list: {}, resume: {}, close: {} },
+      });
+
+      const listed = await agent_context.request(methods.agent.session.list, { cwd: cwd.path });
+      expect(listed.sessions).toEqual([
+        {
+          sessionId: "linguagacha-saved-1",
+          cwd: cwd.path,
+          updatedAt: "2026-12-27T00:00:00.000Z",
+        },
+      ]);
+
+      const resumed = await agent_context.request(methods.agent.session.resume, {
+        sessionId: "linguagacha-saved-1",
+        cwd: cwd.path,
+        mcpServers: [],
+        configOptions: [{ configId: "target_language", value: "EN" }],
+      });
+      expect(set_languages).toHaveBeenCalledWith("JA", "EN");
+      expect(resumed.configOptions).toMatchObject([
+        { id: "source_language", currentValue: "JA" },
+        { id: "target_language", currentValue: "EN" },
+      ]);
+      // 同一连接重复 resume 同一 sessionId 须拒绝。
+      await expect(
+        agent_context.request(methods.agent.session.resume, {
+          sessionId: "linguagacha-saved-1",
+          cwd: cwd.path,
+          mcpServers: [],
+        }),
+      ).rejects.toMatchObject({ code: -32600 });
+      await agent_context.request(methods.agent.session.close, {
+        sessionId: "linguagacha-saved-1",
+      });
+
+      const loaded = await agent_context.request(methods.agent.session.load, {
+        sessionId: "linguagacha-saved-1",
+        cwd: cwd.path,
+        mcpServers: [],
+      });
+      expect(loaded.configOptions).toMatchObject([
+        { id: "source_language", currentValue: "EN" },
+        { id: "target_language", currentValue: "ZH-HANT" },
+      ]);
+      await vi.waitFor(() =>
+        expect(updates).toEqual([
+          { sessionUpdate: "user_message_chunk", messageId: "u-1", content: text("上一轮消息") },
+          { sessionUpdate: "agent_message_chunk", messageId: "a-1", content: text("上一轮回复") },
+        ]),
+      );
+      await agent_context.request(methods.agent.session.prompt, {
+        sessionId: "linguagacha-saved-1",
+        prompt: [text("继续导出")],
+      });
+      expect(prompt).toHaveBeenCalledTimes(1);
+    },
+    updates,
+  );
+});
